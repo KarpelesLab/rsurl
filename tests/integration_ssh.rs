@@ -29,7 +29,7 @@ struct PasswordAuth;
 impl Authenticator for PasswordAuth {
     fn evaluate(&mut self, attempt: AuthAttempt) -> AuthDecision {
         match attempt {
-            AuthAttempt::Password { user, password } if user == USER && password == PASS => {
+            AuthAttempt::Password { user, password, .. } if user == USER && password == PASS => {
                 AuthDecision::Accept
             }
             _ => AuthDecision::Reject,

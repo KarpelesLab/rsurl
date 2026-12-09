@@ -148,11 +148,10 @@ impl Picker {
         exclude: &HashSet<usize>,
     ) -> Option<usize> {
         let mut best: Option<(u32, usize)> = None;
-        for i in 0..self.availability.len() {
+        for (i, &avail) in self.availability.iter().enumerate() {
             if ours.has(i) || !peer_has.has(i) || exclude.contains(&i) {
                 continue;
             }
-            let avail = self.availability[i];
             if best.is_none_or(|(b, _)| avail < b) {
                 best = Some((avail, i));
             }

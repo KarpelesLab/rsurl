@@ -16,7 +16,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{ring as crypto, CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme};
 use zeroize::Zeroize;
@@ -377,9 +377,11 @@ pub(crate) fn build_client_conn(sni: &str, opts: &mut TlsOpts) -> Result<ClientC
             None => verified.with_no_client_auth(),
         }
     } else {
-        let dangerous = ClientConfig::builder_with_protocol_versions(&versions)
+        let builder = ClientConfig::builder_with_protocol_versions(&versions);
+        let no_verify = NoVerify::new(builder.crypto_provider());
+        let dangerous = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerify::new()));
+            .with_custom_certificate_verifier(Arc::new(no_verify));
         match identity {
             Some((chain, key)) => dangerous
                 .with_client_auth_cert(chain, key)
@@ -801,8 +803,9 @@ struct NoVerify {
 }
 
 impl NoVerify {
-    fn new() -> Self {
-        let provider: CryptoProvider = crypto::default_provider();
+    /// Takes the signature algorithms from the config builder's own provider,
+    /// so the handshake signature checks match the provider actually in use.
+    fn new(provider: &CryptoProvider) -> Self {
         Self {
             sig_algs: provider.signature_verification_algorithms,
         }
