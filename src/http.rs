@@ -4341,7 +4341,7 @@ impl Read for EofBody {
 /// whether the stream closed without a TLS `close_notify` (TLS-1); only the
 /// two concrete types we actually box are implemented, so the boxed value can
 /// answer the question without downcasting.
-trait Rw: Read + Write {
+trait Rw: Read + Write + Send {
     /// See [`TruncationAware::response_truncated`]. Default `false` for the
     /// plaintext transport, which has no `close_notify` to miss.
     fn truncated(&self) -> bool {
@@ -6454,5 +6454,16 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status, 200);
+    }
+}
+
+#[cfg(test)]
+mod send_bounds {
+    /// A streaming body is handed to readers on other threads (media
+    /// sources, download workers), so it must stay `Send`.
+    #[test]
+    fn body_reader_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<super::BodyReader>();
     }
 }
