@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.24](https://github.com/KarpelesLab/rsurl/compare/v0.1.23...v0.1.24) - 2026-12-24
+
+### Fixed
+
+- *(http)* keep streaming BodyReader Send
+
 ## [0.1.23](https://github.com/KarpelesLab/rsurl/compare/v0.1.22...v0.1.23) - 2026-12-09
 
 ### Other
