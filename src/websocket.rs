@@ -436,8 +436,7 @@ enum WsTransportKind {
         read: Mutex<Box<dyn crate::net::NetStream>>,
         write: Mutex<Box<dyn crate::net::NetStream>>,
     },
-    // Boxed: the TLS state machine is large (esp. the rustls backend); boxing
-    // keeps the enum compact.
+    // Boxed: the TLS state machine is large; boxing keeps the enum compact.
     Tls(Box<crate::tls::TlsConn>),
     Shared(Mutex<Box<dyn ReadWrite>>),
 }

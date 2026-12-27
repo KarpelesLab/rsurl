@@ -20,7 +20,6 @@ name = "curl"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-# Reuse the same TLS backend the parent crate defaults to. No default features
-# here so a `--no-default-features --features rustls-tls` parent build can be
-# matched by passing the same to `-p curl-compat`.
+# No default features: only the TLS stack and IDN, not the parent crate's SSH
+# and BitTorrent stacks.
 rsurl = { path = "..", default-features = false, features = ["purecrypto-tls", "idn"] }

@@ -139,11 +139,10 @@ pub struct Request {
     /// added on top of the system roots / `--cacert` bundle.
     pub(crate) ca_path: Option<String>,
     /// Path to a CRL file (curl `--crlfile`) to check the server chain against.
-    /// Honored by the purecrypto-tls backend; the rustls backend errors.
     pub(crate) crl_file: Option<String>,
     /// Cipher-suite restriction (curl `--ciphers`, TLS≤1.2 OpenSSL names) +
     /// (curl `--tls13-ciphers`, IANA names). Parsed to IANA IDs in
-    /// [`tls_opts_from`]. Honored by purecrypto-tls; the rustls backend errors.
+    /// [`tls_opts_from`].
     pub(crate) ciphers: Option<String>,
     pub(crate) tls13_ciphers: Option<String>,
     /// Optional cancellation handle. When set and cancelled from another thread,
@@ -811,8 +810,7 @@ impl Request {
     }
 
     /// Check the server certificate chain against the CRL in `path` (curl
-    /// `--crlfile`). Honored by the default purecrypto-tls backend; the
-    /// rustls-tls backend returns an error.
+    /// `--crlfile`).
     pub fn crl_file(mut self, path: &str) -> Self {
         self.crl_file = Some(path.to_string());
         self
@@ -2814,7 +2812,7 @@ fn run_plain_core(
 /// and reused without a fresh handshake; a stale pooled socket retries once on a
 /// fresh dial. After a reusable response the `(socket, engine)` pair is parked
 /// again.
-#[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 fn send_https_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response> {
     // Direct, pool-eligible requests may reuse a warm TLS session.
     let may_pool = h1_pool_eligible(req);
@@ -2865,13 +2863,12 @@ fn send_https_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response>
 ///    `verify && callback.is_none()` rule): its verdict decides, and the SAN
 ///    check is skipped (the callback owns it).
 /// 3. Otherwise, when verifying, a **SAN-required hostname check** (TLS-4): reject
-///    a leaf with no Subject Alternative Name (the purecrypto backend would
-///    otherwise fall back to deprecated Common-Name matching; harmless on the
-///    rustls/webpki backend, which already rejected it during the handshake).
+///    a leaf with no Subject Alternative Name (the TLS backend would otherwise
+///    fall back to deprecated Common-Name matching).
 ///
 /// `chain` is the peer certificate chain (leaf first, DER) from the completed
 /// handshake; `pins` are the parsed SPKI pins.
-#[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 fn verify_core_peer_certificates(
     chain: &[Vec<u8>],
     req: &Request,
@@ -2896,7 +2893,7 @@ fn verify_core_peer_certificates(
 /// ([`tls_pool_eligible`]). `timing` carries `(start, namelookup, connect)` for a
 /// fresh dial; `None` when reusing a pooled socket. A fresh dial also records
 /// `appconnect` (TLS handshake complete) and `starttransfer`.
-#[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 fn run_https_core(
     mut tcp: TcpStream,
     req: &Request,
@@ -3140,7 +3137,7 @@ fn h1_pool_eligible(req: &Request) -> bool {
 
 /// Check out a warm TLS session (socket + engine) for the sans-IO core path.
 /// Only pool-eligible requests ([`tls_pool_eligible`]) may reuse a session.
-#[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 fn core_pool_checkout_tls(req: &Request) -> Option<crate::pool::CoreTlsConn> {
     if !tls_pool_eligible(req) {
         return None;
@@ -5732,25 +5729,18 @@ mod tests {
             .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding")));
     }
 
-    /// Serve one HTTPS request over a real socket using the test rustls server
-    /// cert, replying `response` after draining the request head. Only built
-    /// under the rustls backend (the server side needs `rustls::ServerConnection`).
-    #[cfg(feature = "rustls-tls")]
+    /// Serve one HTTPS request over a real socket as the test `localhost`
+    /// server (a certificate the default trust store does not vouch for),
+    /// replying `response` after draining the request head.
     fn serve_https_once(response: &'static [u8]) -> u16 {
-        use rustls::ServerConnection;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
-            let cfg = crate::proto::tls::rustls_tests::server_config();
-            let mut server = ServerConnection::new(cfg).unwrap();
-            // Scope the TLS stream so its `&mut sock` borrow ends before the
-            // graceful close below.
-            {
-                let mut tls = rustls::Stream::new(&mut server, &mut sock);
-                // rustls::Stream runs the handshake lazily on first I/O.
+            // A client that fails its trust policy aborts the handshake.
+            if let Some(mut tls) = crate::tls::test_server::accept_trusted(&sock) {
                 let mut buf = Vec::new();
                 let mut byte = [0u8; 1];
                 while tls.read(&mut byte).map(|n| n == 1).unwrap_or(false) {
@@ -5769,7 +5759,6 @@ mod tests {
         port
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn p1_https_core_get_over_real_socket() {
         // The sans-IO TLS path (TlsClient + io::blocking::drive) carries a real
@@ -5857,10 +5846,8 @@ mod tests {
     }
 
     /// TLS keep-alive server: accept one connection, then serve `requests`
-    /// sequential cycles over a single rustls session (proving session reuse).
-    #[cfg(feature = "rustls-tls")]
+    /// sequential cycles over a single TLS session (proving session reuse).
     fn serve_https_keepalive(requests: usize, response: &'static [u8]) -> u16 {
-        use rustls::ServerConnection;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -5868,12 +5855,7 @@ mod tests {
                 return;
             };
             drop(listener);
-            let cfg = crate::proto::tls::rustls_tests::server_config();
-            let mut server = ServerConnection::new(cfg).unwrap();
-            // Scope the TLS stream so its `&mut sock` borrow ends before the
-            // graceful close below.
-            {
-                let mut tls = rustls::Stream::new(&mut server, &mut sock);
+            if let Some(mut tls) = crate::tls::test_server::accept_trusted(&sock) {
                 for _ in 0..requests {
                     let mut buf = Vec::new();
                     let mut byte = [0u8; 1];
@@ -5897,7 +5879,6 @@ mod tests {
         port
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn p2_core_tls_reuses_pooled_session() {
         // The test server uses a self-signed cert, so the request must run with
@@ -5933,7 +5914,7 @@ mod tests {
         let (tcp2, engine) = parked.expect("warm TLS session should be parked after leg 1");
 
         // Leg 2: resume the pooled session — no fresh dial, no new handshake (the
-        // server dropped its listener and reused one ServerConnection).
+        // server dropped its listener and serves one TLS session).
         let r2 = run_https_core(
             tcp2,
             &req,
@@ -5949,7 +5930,6 @@ mod tests {
 
     // --- Cutover P3: post-handshake trust policy on the sans-IO HTTPS path ---
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn p3_core_tls_pin_mismatch_fails_closed() {
         // Pinning is enforced after the handshake even with verification off, so
@@ -5967,7 +5947,6 @@ mod tests {
         assert!(err.is_err(), "a pin mismatch must fail closed: {err:?}");
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn p3_core_tls_verify_callback_reject_fails() {
         let port = serve_https_once(
@@ -5983,7 +5962,6 @@ mod tests {
         assert!(err.is_err(), "callback Reject must fail: {err:?}");
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn p3_core_tls_verify_callback_accept_succeeds() {
         let port = serve_https_once(
@@ -6285,19 +6263,14 @@ mod tests {
         assert_eq!(Request::get(&url).unwrap().send().unwrap().body, b"2");
     }
 
-    #[cfg(feature = "rustls-tls")]
     fn serve_https_close_delimited(close_notify: bool) -> u16 {
-        use rustls::ServerConnection;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
-            let mut server =
-                ServerConnection::new(crate::proto::tls::rustls_tests::server_config()).unwrap();
-            {
-                let mut tls = rustls::Stream::new(&mut server, &mut sock);
+            if let Some(mut tls) = crate::tls::test_server::accept_trusted(&sock) {
                 let mut buf = Vec::new();
                 let mut byte = [0u8; 1];
                 while tls.read(&mut byte).map(|n| n == 1).unwrap_or(false) {
@@ -6309,17 +6282,15 @@ mod tests {
                 // No Content-Length / chunked: the body ends at the close.
                 let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial");
                 let _ = tls.flush();
-            }
-            if close_notify {
-                server.send_close_notify();
-                let _ = server.write_tls(&mut sock);
+                if close_notify {
+                    let _ = tls.close();
+                }
             }
             crate::test_support::graceful_close(&mut sock);
         });
         port
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn close_delimited_https_body_requires_close_notify() {
         // TLS-1 on the sans-IO HTTPS path: without close_notify the transport
@@ -6881,7 +6852,6 @@ mod tests {
         assert_eq!(accepted(&accepts), 1, "four exchanges, one connection");
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn streamed_https_body_parks_and_resumes_the_tls_session() {
         // The test server's certificate is self-signed, so the request runs with
@@ -6965,7 +6935,6 @@ mod tests {
         assert!(parked().is_some());
     }
 
-    #[cfg(feature = "rustls-tls")]
     fn read_all_stream(mut body: H1Stream) -> Vec<u8> {
         let mut out = Vec::new();
         body.read_to_end(&mut out).unwrap();
@@ -6973,11 +6942,10 @@ mod tests {
     }
 
     #[test]
-    fn streamed_https_reuses_the_session_on_the_active_backend() {
-        // The same streamed -> buffered -> streamed relay as above, against the
-        // backend-neutral test server, so it also runs on the purecrypto engine
-        // (the default backend); here over the public `send_reader` shape of a
-        // `Content-Length` body read to exactly its length.
+    fn streamed_https_reuses_the_session() {
+        // The same streamed -> buffered -> streamed relay as above; here over
+        // the public `send_reader` shape of a `Content-Length` body read to
+        // exactly its length.
         use crate::tls::test_server::TestServer;
         use crate::tls::ProtocolVersion;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7062,7 +7030,6 @@ mod tests {
         assert_eq!(server.join().unwrap(), 3);
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn streamed_https_enforces_trust_policy_before_the_request() {
         // A pin mismatch must fail the streamed path closed — and before the
@@ -7093,13 +7060,11 @@ mod tests {
         assert_eq!(read_all(reader), b"hi");
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn tls_trust_policy_failure_sends_no_request() {
         // The pin / verify-callback verdict is only known after the handshake.
         // A peer that fails it must never be sent the request — it may carry
         // credentials — on the buffered or the streamed path.
-        use rustls::ServerConnection;
         use std::sync::atomic::{AtomicBool, Ordering};
         let serve = || {
             let got_request = Arc::new(AtomicBool::new(false));
@@ -7110,10 +7075,7 @@ mod tests {
                 let Ok((mut sock, _)) = listener.accept() else {
                     return;
                 };
-                let cfg = crate::proto::tls::rustls_tests::server_config();
-                let mut server = ServerConnection::new(cfg).unwrap();
-                {
-                    let mut tls = rustls::Stream::new(&mut server, &mut sock);
+                if let Some(mut tls) = crate::tls::test_server::accept_trusted(&sock) {
                     let mut byte = [0u8; 1];
                     if tls.read(&mut byte).map(|n| n == 1).unwrap_or(false) {
                         flag.store(true, Ordering::SeqCst);
@@ -7151,7 +7113,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn streamed_close_delimited_https_body_requires_close_notify() {
         // TLS-1 on the streamed path: a close-delimited body is complete only

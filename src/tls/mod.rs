@@ -1,80 +1,62 @@
-//! TLS support, with a pluggable backend.
-//!
-//! Two backends are available via Cargo features:
-//!
-//! * `purecrypto-tls` (default) — `purecrypto::tls`, the pure-Rust stack
-//!   that ships with the rest of `rsurl`'s crypto.
-//! * `rustls-tls` — rustls 0.23 with the `ring` crypto provider.
-//!
-//! When both features are enabled, `rustls-tls` wins. This makes
-//! `cargo build --features rustls-tls` (without `--no-default-features`)
-//! still do what users expect, instead of failing on a feature clash.
+//! TLS support, on `purecrypto::tls` — the pure-Rust stack that ships with the
+//! rest of `rsurl`'s crypto. It is the only backend, compiled under the
+//! `purecrypto-tls` feature (on by default, and required: there is no TLS-less
+//! native build).
 //!
 //! The public surface (`TlsStream`, `TlsOpts`, `connect_over*`,
-//! `load_*_roots`, and the methods called on `TlsStream`) is identical
-//! between backends — [`ProtocolVersion`] is the one type that had to be
-//! unified into a backend-neutral enum so callers don't link against
-//! either crypto crate.
+//! `load_*_roots`, and the methods called on `TlsStream`) names no
+//! `purecrypto` type beyond the re-exported [`RootCertStore`];
+//! [`ProtocolVersion`] is a crate-owned enum so callers don't link against the
+//! crypto crate.
 //!
-//! Note: HTTP/3 (`src/http3.rs`) always uses purecrypto's TLS, regardless
-//! of this feature, because it is built on `purecrypto::quic` which is
-//! itself built on `purecrypto::tls`.
+//! HTTP/3 (`src/http3.rs`) uses the same TLS stack, through `purecrypto::quic`.
 
 mod common;
 pub use common::{CertVerdict, CertVerify, ProtocolVersion, VerifyCallback};
 
-// Purecrypto-flavoured root-store loaders, always compiled because HTTP/3
-// is bound to purecrypto's QUIC stack regardless of which TLS backend is
-// active. The active backend's `load_*_roots` functions may or may not use
-// these — the purecrypto backend re-exports them as its public API, the
-// rustls backend has its own.
+// Root-store loaders, shared by the TLS backend (which re-exports them as its
+// public API) and HTTP/3's QUIC stack.
 pub(crate) mod pc_roots;
 
-// Backend-neutral client-auth (`-E`/`--key`/`--pass`) and public-key pinning
-// (`--pinnedpubkey`) helpers. The SPKI/pin logic uses purecrypto's x509
-// parser, which is always linked regardless of the active TLS backend.
+// Client-auth (`-E`/`--key`/`--pass`) and public-key pinning
+// (`--pinnedpubkey`) helpers.
 pub(crate) mod client_auth;
 pub(crate) use client_auth::{cipher_names_to_ids, parse_pinned_pubkey};
 
 // curl-flag TLS settings (paths, pin specs) → backend `TlsOpts`, shared by
 // HTTP and the non-HTTP protocols.
-#[cfg(any(feature = "purecrypto-tls", feature = "rustls-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 mod settings;
-#[cfg(any(feature = "purecrypto-tls", feature = "rustls-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 pub(crate) use settings::{proxy_tls_builder_methods, verify_peer_chain, TlsSettings};
 
 // In-process purecrypto TLS server + session-resumption tests.
-#[cfg(all(test, any(feature = "purecrypto-tls", feature = "rustls-tls")))]
+#[cfg(all(test, feature = "purecrypto-tls"))]
 pub(crate) mod test_server;
 
-#[cfg(feature = "rustls-tls")]
-mod rustls;
-#[cfg(feature = "rustls-tls")]
-use rustls as backend;
-
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+#[cfg(feature = "purecrypto-tls")]
 mod purecrypto;
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+#[cfg(feature = "purecrypto-tls")]
 use purecrypto as backend;
 
-#[cfg(not(any(feature = "purecrypto-tls", feature = "rustls-tls")))]
+#[cfg(not(feature = "purecrypto-tls"))]
 compile_error!(
-    "rsurl: no TLS backend enabled. Enable either `purecrypto-tls` \
-     (default) or `rustls-tls`."
+    "rsurl: the TLS backend is not enabled. Enable the `purecrypto-tls` \
+     feature (on by default)."
 );
 
-// Gated on a backend being present so the no-backend build prints only the
+// Gated on the backend being present so the no-backend build prints only the
 // compile_error! above, not a confusing follow-on "unresolved import".
-#[cfg(any(feature = "purecrypto-tls", feature = "rustls-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 pub use backend::{
     connect_over, connect_over_tls, connect_over_with_alpn, load_roots_from_dir,
     load_roots_from_file, RootCertStore, TlsConn, TlsOpts, TlsSessionCache, TlsStream,
 };
 
 /// The TLS reference identity for a URL host: an IPv6 literal loses its URL
-/// brackets and zone ID (`[fe80::1%25en0]` → `fe80::1`) so both backends parse
-/// it as an IP (matched against iPAddress SANs, and — on rustls — never sent as
-/// SNI); DNS names pass through unchanged.
+/// brackets and zone ID (`[fe80::1%25en0]` → `fe80::1`) so the backend parses
+/// it as an IP (matched against iPAddress SANs); DNS names pass through
+/// unchanged.
 pub(crate) fn server_name(host: &str) -> &str {
     let h = crate::url::unbracket(host);
     match h.find('%') {
@@ -104,41 +86,26 @@ pub(crate) fn reject_pipelined_plaintext(
     }
 }
 
-/// Build a socket-free sans-IO TLS client engine for the active backend,
-/// configured from `sni` and `opts`. The blocking/async drivers drive the
-/// returned engine via [`crate::proto::tls::TlsClient`]; this is the
-/// connect-construction half of the sans-IO request stack, used by
-/// `http::run_https_core`. Post-handshake checks (verify callback, public-key
-/// pinning) remain the driver's responsibility — they need the peer chain,
-/// available only after the handshake (see `http::verify_core_peer_certificates`).
-/// Returns the active backend's concrete engine type (exactly one backend
-/// compiles, so this is a single type per build).
-#[cfg(feature = "rustls-tls")]
+/// Build a socket-free sans-IO TLS client engine, configured from `sni` and
+/// `opts`. The blocking/async drivers drive the returned engine via
+/// [`crate::proto::tls::TlsClient`]; this is the connect-construction half of
+/// the sans-IO request stack, used by `http::run_https_core`. Post-handshake
+/// checks (verify callback, public-key pinning) remain the driver's
+/// responsibility — they need the peer chain, available only after the
+/// handshake (see `http::verify_core_peer_certificates`).
+#[cfg(feature = "purecrypto-tls")]
 pub(crate) fn build_client_engine(
     sni: &str,
     opts: &mut TlsOpts,
-) -> crate::error::Result<crate::proto::tls::RustlsEngine> {
-    Ok(crate::proto::tls::RustlsEngine::new(
-        backend::build_client_conn(sni, opts)?,
-    ))
-}
-
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
-pub(crate) fn build_client_engine(
-    sni: &str,
-    opts: &mut TlsOpts,
-) -> crate::error::Result<crate::proto::tls::PurecryptoEngine> {
-    crate::proto::tls::PurecryptoEngine::new(backend::build_client_conn(sni, opts)?)
+) -> crate::error::Result<ClientEngine> {
+    ClientEngine::new(backend::build_client_conn(sni, opts)?)
 }
 
 /// The concrete [`TlsEngine`](crate::proto::tls::TlsEngine) type
-/// [`build_client_engine`] returns for the active backend — exactly one backend
-/// compiles per build, so this is a single type. Lets callers that must *name*
-/// the engine (e.g. the async TLS stream behind `wss://`) avoid a generic
-/// parameter or a `Box<dyn TlsEngine>`.
-#[cfg(feature = "rustls-tls")]
-pub(crate) type ClientEngine = crate::proto::tls::RustlsEngine;
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+/// [`build_client_engine`] returns. Lets callers that must *name* the engine
+/// (e.g. the async TLS stream behind `wss://`) avoid a generic parameter or a
+/// `Box<dyn TlsEngine>`.
+#[cfg(feature = "purecrypto-tls")]
 pub(crate) type ClientEngine = crate::proto::tls::PurecryptoEngine;
 
 #[cfg(test)]
@@ -154,9 +121,8 @@ mod tests {
         assert_eq!(server_name("example.com"), "example.com");
     }
 
-    /// A URL-form IPv6 host (`[::1]`) must build a client engine on the active
-    /// backend — rustls used to reject it as an invalid DNS name, and
-    /// purecrypto could never match it against an iPAddress SAN.
+    /// A URL-form IPv6 host (`[::1]`) must build a client engine: left
+    /// bracketed, it could never match an iPAddress SAN.
     #[test]
     fn client_engine_accepts_bracketed_ipv6_host() {
         for verify in [true, false] {

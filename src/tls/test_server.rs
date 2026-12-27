@@ -1,10 +1,8 @@
-//! Test-only in-process TLS server, built on the same stack as the active
-//! client backend (purecrypto, or rustls under `rustls-tls`), and the TLS
-//! session-resumption tests that run against it.
+//! Test-only in-process TLS server, built on purecrypto like the client, and
+//! the TLS session-resumption tests that run against it.
 //!
-//! Every [`TestServer`] shares one resumption state (a fixed purecrypto ticket
-//! key, or one rustls session store), so a server resumes sessions minted by
-//! another. A server built with `rogue = true` presents a self-signed
+//! Every [`TestServer`] shares one resumption state (a fixed ticket key), so a
+//! server resumes sessions minted by another. A server built with `rogue = true` presents a self-signed
 //! certificate the test CA does not vouch for: a verifying client can only
 //! complete a handshake with it by *resuming* a session (a resumed handshake
 //! carries no certificate), which lets a test enforce resumption the way
@@ -94,15 +92,12 @@ pub(crate) trait ServerTls: Read + Write + Send {
     /// Send `close_notify`.
     fn close(&mut self) -> io::Result<()>;
     /// Whether the handshake resumed a session, when the server stack can
-    /// tell (rustls can; purecrypto's `Connection` does not expose it).
+    /// tell (purecrypto's `Connection` does not expose it).
     fn resumed(&self) -> Option<bool>;
 }
 
 /// A TLS server configuration accepting `min..=max`.
 pub(crate) struct TestServer {
-    #[cfg(feature = "rustls-tls")]
-    cfg: std::sync::Arc<rustls::ServerConfig>,
-    #[cfg(not(feature = "rustls-tls"))]
     cfg: purecrypto::tls::Config,
 }
 
@@ -126,44 +121,6 @@ impl TestServer {
         }
     }
 
-    #[cfg(feature = "rustls-tls")]
-    fn build(
-        min: ProtocolVersion,
-        max: ProtocolVersion,
-        cert: &str,
-        key: &str,
-        alpn: &[&[u8]],
-    ) -> std::sync::Arc<rustls::ServerConfig> {
-        use std::sync::{Arc, OnceLock};
-        static STORE: OnceLock<Arc<rustls::server::ServerSessionMemoryCache>> = OnceLock::new();
-        let store = STORE.get_or_init(|| rustls::server::ServerSessionMemoryCache::new(256));
-        let rank = |v: ProtocolVersion| u8::from(v == ProtocolVersion::TLSv1_3);
-        let versions: Vec<&'static rustls::SupportedProtocolVersion> = [
-            (ProtocolVersion::TLSv1_2, &rustls::version::TLS12),
-            (ProtocolVersion::TLSv1_3, &rustls::version::TLS13),
-        ]
-        .into_iter()
-        .filter(|(v, _)| rank(min) <= rank(*v) && rank(*v) <= rank(max))
-        .map(|(_, rv)| rv)
-        .collect();
-        let certs = rustls_pemfile::certs(&mut cert.as_bytes())
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .unwrap();
-        let key = rustls_pemfile::private_key(&mut key.as_bytes())
-            .unwrap()
-            .unwrap();
-        let mut cfg = rustls::ServerConfig::builder_with_protocol_versions(&versions)
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .unwrap();
-        // One store for every test server: TLS 1.2 session IDs and TLS 1.3
-        // (stateful) tickets minted by one are resumable on another.
-        cfg.session_storage = store.clone();
-        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-        Arc::new(cfg)
-    }
-
-    #[cfg(not(feature = "rustls-tls"))]
     fn build(
         min: ProtocolVersion,
         max: ProtocolVersion,
@@ -189,43 +146,27 @@ impl TestServer {
     }
 
     /// Run the server handshake over `sock`.
-    #[cfg(feature = "rustls-tls")]
-    pub(crate) fn accept(&self, mut sock: TcpStream) -> io::Result<Box<dyn ServerTls>> {
-        let mut conn = rustls::ServerConnection::new(self.cfg.clone()).map_err(io::Error::other)?;
-        while conn.is_handshaking() {
-            conn.complete_io(&mut sock)?;
-        }
-        // Flush what followed the handshake (TLS 1.3 NewSessionTicket).
-        while conn.wants_write() {
-            conn.write_tls(&mut sock)?;
-        }
-        Ok(Box::new(rustls::StreamOwned::new(conn, sock)))
-    }
-
-    /// Run the server handshake over `sock`.
-    #[cfg(not(feature = "rustls-tls"))]
     pub(crate) fn accept(&self, sock: TcpStream) -> io::Result<Box<dyn ServerTls>> {
         Ok(Box::new(pc_server::ServerStream::accept(sock, &self.cfg)?))
     }
+
+    /// A fresh server-side engine, for tests that shuttle the records
+    /// themselves instead of going through a socket.
+    pub(crate) fn connection(&self) -> purecrypto::tls::Connection {
+        purecrypto::tls::Connection::server(&self.cfg).unwrap()
+    }
 }
 
-#[cfg(feature = "rustls-tls")]
-impl ServerTls for rustls::StreamOwned<rustls::ServerConnection, TcpStream> {
-    fn close(&mut self) -> io::Result<()> {
-        self.conn.send_close_notify();
-        while self.conn.wants_write() {
-            self.conn.write_tls(&mut self.sock)?;
-        }
-        Ok(())
-    }
-
-    fn resumed(&self) -> Option<bool> {
-        Some(self.conn.handshake_kind() == Some(rustls::HandshakeKind::Resumed))
-    }
+/// Terminate TLS on `sock` as the trusted `localhost` server (TLS 1.2 or 1.3),
+/// leaving the caller its socket for the TCP-level close. `None` when the
+/// handshake fails — e.g. a client that rejected the certificate.
+pub(crate) fn accept_trusted(sock: &TcpStream) -> Option<Box<dyn ServerTls>> {
+    TestServer::new(ProtocolVersion::TLSv1_2, ProtocolVersion::TLSv1_3, false)
+        .accept(sock.try_clone().ok()?)
+        .ok()
 }
 
 /// A blocking server-side stream over purecrypto's sans-I/O `Connection`.
-#[cfg(not(feature = "rustls-tls"))]
 mod pc_server {
     use std::io::{self, Read, Write};
     use std::net::TcpStream;
@@ -345,7 +286,7 @@ mod pc_server {
     }
 }
 
-/// Client-side resumption tests on the active backend.
+/// Client-side resumption tests.
 mod resumption {
     use std::net::TcpListener;
 

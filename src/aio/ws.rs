@@ -43,7 +43,7 @@ use crate::websocket::{
 
 use super::{TlsOptions, WsMessage};
 
-#[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 use crate::io::asynctls::AsyncTlsStream;
 
 /// Cap on the handshake response header block, to bound memory on a hostile or
@@ -57,7 +57,7 @@ enum Transport<C> {
     Plain(C),
     // Boxed: the TLS engine is far larger than a bare socket, so an unboxed
     // variant would bloat every `Plain` connection too (clippy::large_enum_variant).
-    #[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+    #[cfg(feature = "purecrypto-tls")]
     Tls(Box<AsyncTlsStream<C>>),
 }
 
@@ -65,7 +65,7 @@ impl<C: AsyncConn> AsyncConn for Transport<C> {
     async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Transport::Plain(c) => c.read(buf).await,
-            #[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+            #[cfg(feature = "purecrypto-tls")]
             Transport::Tls(t) => t.read(buf).await,
         }
     }
@@ -73,7 +73,7 @@ impl<C: AsyncConn> AsyncConn for Transport<C> {
     async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         match self {
             Transport::Plain(c) => c.write_all(buf).await,
-            #[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+            #[cfg(feature = "purecrypto-tls")]
             Transport::Tls(t) => t.write_all(buf).await,
         }
     }
@@ -81,7 +81,7 @@ impl<C: AsyncConn> AsyncConn for Transport<C> {
     async fn flush(&mut self) -> io::Result<()> {
         match self {
             Transport::Plain(c) => c.flush().await,
-            #[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+            #[cfg(feature = "purecrypto-tls")]
             Transport::Tls(t) => t.flush().await,
         }
     }
@@ -196,12 +196,12 @@ impl<C: AsyncConn> WebSocket<C> {
             let transport = match u.scheme.as_str() {
                 "ws" => Transport::Plain(conn),
                 "wss" => {
-                    #[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+                    #[cfg(feature = "purecrypto-tls")]
                     {
                         let tls = AsyncTlsStream::connect(conn, &u.host, &tls.settings).await?;
                         Transport::Tls(Box::new(tls))
                     }
-                    #[cfg(not(any(feature = "rustls-tls", feature = "purecrypto-tls")))]
+                    #[cfg(not(feature = "purecrypto-tls"))]
                     {
                         let _ = (conn, tls);
                         return Err(Error::UnsupportedScheme(

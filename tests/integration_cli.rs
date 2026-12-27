@@ -657,14 +657,15 @@ fn socks_noproxy_redirect_external_to_internal_goes_direct() {
 /// the tunnelled request itself: plain HTTP answers `via-proxy`, and a TLS
 /// ClientHello gets a second (origin) TLS session with the same untrusted
 /// certificate, answering `via-proxy-tls`.
-#[cfg(feature = "rustls-tls")]
 mod https_proxy {
-    use std::io::{Read, Write};
+    use std::io::{self, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
     use std::time::Duration;
 
-    // Same test CA / `localhost` leaf as the crate's rustls unit tests.
+    use purecrypto::tls::{Config, Connection, HandshakeStatus};
+
+    // Same test CA / `localhost` leaf as the crate's TLS unit tests.
     pub const CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
 MIIBhzCCAS2gAwIBAgIUEJAJGguFhUu6Wi64F9FYb6oJ9bkwCgYIKoZIzj0EAwIw
 GDEWMBQGA1UEAwwNcnN1cmwtdGVzdC1jYTAgFw0yNjA2MjEyMzI2MjFaGA8yMTI2
@@ -699,19 +700,127 @@ un9Yliw2Ah947iGL8Az3H6fsw/W1iLrM+V9Hqob9lsQksUPNlKF8c9z8
 -----END PRIVATE KEY-----
 ";
 
-    fn server_config() -> Arc<rustls::ServerConfig> {
-        let certs = rustls_pemfile::certs(&mut LEAF_CERT_PEM.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let key = rustls_pemfile::private_key(&mut LEAF_KEY_PEM.as_bytes())
-            .unwrap()
-            .unwrap();
-        Arc::new(
-            rustls::ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap(),
-        )
+    fn server_config() -> Config {
+        let leaf = purecrypto::x509::Certificate::from_pem(LEAF_CERT_PEM).unwrap();
+        let key = purecrypto::ec::BoxedEcdsaPrivateKey::from_pkcs8_pem(LEAF_KEY_PEM).unwrap();
+        Config::builder()
+            .tls_only()
+            .identity(
+                vec![leaf.to_der().to_vec()],
+                purecrypto::tls::SigningKey::Ecdsa(key),
+            )
+            .rng(Arc::new(purecrypto::rng::OsRng))
+            .build()
+    }
+
+    fn other(e: purecrypto::tls::Error) -> io::Error {
+        io::Error::other(format!("tls server: {e:?}"))
+    }
+
+    /// A blocking server-side TLS stream over purecrypto's sans-I/O
+    /// `Connection`, generic over its transport so one can run inside another
+    /// (the origin's TLS session inside the proxy's).
+    struct TlsServer<S> {
+        conn: Connection,
+        io: S,
+        plaintext: Vec<u8>,
+        eof: bool,
+    }
+
+    impl<S: Read + Write> TlsServer<S> {
+        /// Run the server handshake over `io`.
+        fn accept(io: S) -> io::Result<Self> {
+            let mut s = TlsServer {
+                conn: Connection::server(&server_config()).map_err(other)?,
+                io,
+                plaintext: Vec::new(),
+                eof: false,
+            };
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                s.flush_tls()?;
+                match s.conn.handshake().map_err(other)? {
+                    HandshakeStatus::Complete => break,
+                    HandshakeStatus::WantWrite => continue,
+                    HandshakeStatus::WantRead => {
+                        let n = s.io.read(&mut buf)?;
+                        if n == 0 {
+                            return Err(io::ErrorKind::UnexpectedEof.into());
+                        }
+                        s.feed(&buf[..n])?;
+                    }
+                }
+            }
+            s.flush_tls()?;
+            Ok(s)
+        }
+
+        fn feed(&mut self, mut wire: &[u8]) -> io::Result<()> {
+            while !wire.is_empty() {
+                let n = self.conn.feed(wire).map_err(other)?;
+                if n == 0 {
+                    return Err(io::Error::other("server engine refused input"));
+                }
+                wire = &wire[n..];
+            }
+            Ok(())
+        }
+
+        fn flush_tls(&mut self) -> io::Result<()> {
+            loop {
+                let out = self.conn.pop().map_err(other)?;
+                if out.is_empty() {
+                    return self.io.flush();
+                }
+                self.io.write_all(&out)?;
+            }
+        }
+
+        /// Send `close_notify`.
+        fn close(&mut self) {
+            if self.conn.close().is_ok() {
+                let _ = self.flush_tls();
+            }
+        }
+    }
+
+    impl<S: Read + Write> Read for TlsServer<S> {
+        fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+            let mut buf = [0u8; 16 * 1024];
+            while self.plaintext.is_empty() {
+                let app = self.conn.recv().map_err(other)?;
+                if !app.is_empty() {
+                    self.plaintext = app;
+                    break;
+                }
+                if self.eof || self.conn.received_close_notify() {
+                    return Ok(0);
+                }
+                let n = self.io.read(&mut buf)?;
+                if n == 0 {
+                    self.eof = true;
+                    continue;
+                }
+                self.feed(&buf[..n])?;
+                self.flush_tls()?;
+            }
+            let n = dst.len().min(self.plaintext.len());
+            dst[..n].copy_from_slice(&self.plaintext[..n]);
+            self.plaintext.drain(..n);
+            Ok(n)
+        }
+    }
+
+    impl<S: Read + Write> Write for TlsServer<S> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.conn.send(data).map_err(other)?;
+            self.flush_tls()?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_tls()
+        }
     }
 
     /// Read an HTTP head (up to the blank line) byte by byte.
@@ -761,11 +870,12 @@ un9Yliw2Ah947iGL8Az3H6fsw/W1iLrM+V9Hqob9lsQksUPNlKF8c9z8
         let _ = s.flush();
     }
 
-    fn serve(sock: TcpStream, cfg: Arc<rustls::ServerConfig>) {
+    fn serve(sock: TcpStream) {
         let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
-        let conn = rustls::ServerConnection::new(cfg.clone()).unwrap();
-        let mut tls = rustls::StreamOwned::new(conn, sock);
         // A client that rejects the proxy certificate aborts here.
+        let Ok(mut tls) = TlsServer::accept(sock) else {
+            return;
+        };
         let Some(head) = read_head(&mut tls) else {
             return;
         };
@@ -783,38 +893,34 @@ un9Yliw2Ah947iGL8Az3H6fsw/W1iLrM+V9Hqob9lsQksUPNlKF8c9z8
             inner: tls,
         };
         if first[0] == 0x16 {
-            // TLS to the origin, inside the proxy's TLS session.
-            let mut origin = rustls::ServerConnection::new(cfg).unwrap();
-            let mut s = rustls::Stream::new(&mut origin, &mut tunnel);
-            if read_head(&mut s).is_some() {
-                respond(&mut s, "via-proxy-tls");
-                s.conn.send_close_notify();
-                let _ = s.flush();
+            // TLS to the origin, inside the proxy's TLS session. A client that
+            // rejects the origin certificate aborts this handshake.
+            if let Ok(mut s) = TlsServer::accept(&mut tunnel) {
+                if read_head(&mut s).is_some() {
+                    respond(&mut s, "via-proxy-tls");
+                }
+                s.close();
             }
         } else if read_head(&mut tunnel).is_some() {
             respond(&mut tunnel, "via-proxy");
         }
-        tunnel.inner.conn.send_close_notify();
-        let _ = tunnel.inner.flush();
+        tunnel.inner.close();
     }
 
     /// Start the mock proxy; returns its port.
     pub fn start() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let cfg = server_config();
         std::thread::spawn(move || {
             for sock in listener.incoming() {
                 let Ok(sock) = sock else { return };
-                let cfg = cfg.clone();
-                std::thread::spawn(move || serve(sock, cfg));
+                std::thread::spawn(move || serve(sock));
             }
         });
         port
     }
 }
 
-#[cfg(feature = "rustls-tls")]
 fn run_via_https_proxy(extra: &[&str], url: &str) -> Output {
     let port = https_proxy::start();
     let proxy = format!("https://localhost:{port}");
@@ -826,7 +932,6 @@ fn run_via_https_proxy(extra: &[&str], url: &str) -> Output {
 
 /// The untrusted proxy certificate is rejected by default, and `-k` (which
 /// only concerns the origin) must not relax proxy verification.
-#[cfg(feature = "rustls-tls")]
 #[test]
 fn https_proxy_untrusted_cert_rejected_by_default_and_with_k() {
     for extra in [&[][..], &["-k"][..]] {
@@ -840,7 +945,6 @@ fn https_proxy_untrusted_cert_rejected_by_default_and_with_k() {
 }
 
 /// `--proxy-insecure` accepts the untrusted proxy; `--proxy-cacert` trusts it.
-#[cfg(feature = "rustls-tls")]
 #[test]
 fn https_proxy_insecure_and_cacert_accept_proxy() {
     let out = run_via_https_proxy(&["--proxy-insecure"], "http://origin.test/");
@@ -881,7 +985,6 @@ fn https_proxy_insecure_and_cacert_accept_proxy() {
 /// `--proxy-insecure` must not relax *origin* verification: an https origin
 /// with an untrusted certificate behind the proxy is still rejected, and is
 /// accepted once the origin's own `--cacert` (or `-k`) trusts it.
-#[cfg(feature = "rustls-tls")]
 #[test]
 fn https_proxy_insecure_keeps_origin_verification() {
     let out = run_via_https_proxy(&["--proxy-insecure"], "https://localhost/");

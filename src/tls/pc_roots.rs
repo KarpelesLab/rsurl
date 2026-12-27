@@ -1,15 +1,8 @@
-//! Purecrypto root-store loading, available regardless of the active TLS
-//! backend.
+//! Root-store loading (`purecrypto::tls::RootCertStore`).
 //!
-//! HTTP/3 (`src/http3.rs`) is built on `purecrypto::quic`, which in turn is
-//! built on `purecrypto::tls` — so HTTP/3 always needs a
-//! `purecrypto::tls::RootCertStore` even when the `rustls-tls` feature is
-//! active. This module keeps the purecrypto-flavoured trust anchors
-//! ([`embedded_roots`]) unconditionally compiled so HTTP/3 has a source of
-//! trust regardless of which TLS backend is selected.
-//!
-//! The `purecrypto-tls` backend re-exports the loaders here as its public API
-//! surface; nothing else uses them.
+//! The TLS backend re-exports the loaders here as its public API surface, and
+//! HTTP/3 (`src/http3.rs`, built on `purecrypto::quic`) takes its default trust
+//! anchors from [`embedded_roots`].
 
 use std::sync::OnceLock;
 
@@ -32,11 +25,6 @@ pub(crate) fn embedded_roots() -> RootCertStore {
 
 /// Load CA certificates from a user-supplied PEM bundle (curl's
 /// `--cacert <file>`). Empty bundle is an error.
-///
-/// Only the purecrypto TLS backend wires this in today (the rustls backend
-/// has its own loader); kept always-compiled and `allow(dead_code)` so any
-/// future HTTP/3-side `--cacert` plumbing can use it without surgery.
-#[allow(dead_code)]
 pub(crate) fn load_from_file(path: &str) -> Result<RootCertStore> {
     let pem = std::fs::read_to_string(path).map_err(Error::Io)?;
     parse_into_store(&pem, path)
@@ -47,11 +35,6 @@ pub(crate) fn load_from_file(path: &str) -> Result<RootCertStore> {
 /// `CERTIFICATE` blocks it contains are added; non-PEM / unreadable files are
 /// skipped. An empty directory (no usable certs found anywhere) is an error so
 /// the user knows the flag had no effect.
-///
-/// Only the purecrypto TLS backend wires this in (the rustls backend has its
-/// own dir loader); kept always-compiled (HTTP/3 is bound to purecrypto) and
-/// `allow(dead_code)` so the rustls-only build doesn't warn.
-#[allow(dead_code)]
 pub(crate) fn add_from_dir(roots: &mut RootCertStore, dir: &str) -> Result<()> {
     let entries = std::fs::read_dir(dir).map_err(Error::Io)?;
     let mut loaded = 0usize;

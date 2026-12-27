@@ -325,11 +325,10 @@ struct Args {
     pinned_pubkey: Option<String>,
     /// `--capath <dir>`: trust additional CA certs from every file in `dir`.
     capath: Option<String>,
-    /// `--crlfile <file>`: CRL to check the server chain against (honored on
-    /// the default purecrypto-tls backend; the rustls backend errors).
+    /// `--crlfile <file>`: CRL to check the server chain against.
     crl_file: Option<String>,
     /// `--ciphers <list>` (TLS≤1.2) / `--tls13-ciphers <list>` (TLS 1.3):
-    /// restrict the offered cipher suites (honored on purecrypto-tls).
+    /// restrict the offered cipher suites.
     ciphers: Option<String>,
     tls13_ciphers: Option<String>,
     /// curl's `--proxy-*` TLS family: settings for the TLS session to an
@@ -3177,7 +3176,7 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             | "--no-styled-output" => {}
             "--ciphers" => a.ciphers = Some(next_val(&mut it, arg)?),
             "--tls13-ciphers" => a.tls13_ciphers = Some(next_val(&mut it, arg)?),
-            // A TLS knob neither backend can honour. Fail loudly rather than
+            // A TLS knob rsurl cannot honour. Fail loudly rather than
             // silently ignore, so a user is never misled into thinking a
             // revocation check is in effect: rsurl does not request or require
             // an OCSP staple.
@@ -6469,10 +6468,9 @@ Options:
                            (SHA-256 of the leaf cert's SPKI); fail on mismatch
       --capath <dir>       trust extra CA certs from every file in <dir>
                            (in addition to system roots / --cacert)
-      --crlfile <file>     check the server chain against this CRL (PEM/DER;
-                           default backend only)
+      --crlfile <file>     check the server chain against this CRL (PEM/DER)
       --ciphers <list>     restrict TLS<=1.2 cipher suites (OpenSSL/IANA names,
-                           ':'-separated; default backend only)
+                           ':'-separated)
       --tls13-ciphers <l>  restrict TLS 1.3 cipher suites (IANA TLS_* names)
       --limit-rate <speed> cap download rate (e.g. 200k, 1M) on -o/-O downloads
   -y, --speed-time <s> / -Y, --speed-limit <bps>

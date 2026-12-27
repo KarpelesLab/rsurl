@@ -199,7 +199,7 @@ fn to_pc_version(v: ProtocolVersion) -> purecrypto::tls::ProtocolVersion {
 }
 
 /// Load CA certificates from a user-supplied PEM bundle (the `--cacert <file>`
-/// flag in curl). Thin wrapper around [`super::pc_roots::load_from_file`].
+/// flag in curl).
 pub fn load_roots_from_file(path: &str) -> Result<RootCertStore> {
     pc_roots::load_from_file(path)
 }
@@ -426,7 +426,7 @@ pub fn connect_over_tls<S: Read + Write>(
         }
     }
     s.harvest_session();
-    // Post-handshake trust policy (shared with the rustls backend): enforce
+    // Post-handshake trust policy: enforce
     // public-key pinning FIRST and unconditionally — a pin mismatch fails closed
     // even when a verify callback is present — then defer to a caller-owned
     // verify callback if one is set (authoritative; the browser model). The
@@ -445,8 +445,8 @@ pub fn connect_over_tls<S: Read + Write>(
     }
     // TLS-4: reject a server leaf with no Subject Alternative Name. purecrypto's
     // hostname check falls back to Common Name when the leaf has no SAN; CN
-    // matching is deprecated and rejected by webpki/browsers and the rustls
-    // backend, so align the default backend with modern standards. Only meaningful
+    // matching is deprecated and rejected by webpki and browsers, so align
+    // with modern standards. Only meaningful
     // when we actually verified the chain (`-k` skips hostname verification too).
     if effective_verify && leaf.is_some_and(|der| !client_auth::leaf_has_san(der)) {
         return Err(Error::BadResponse(

@@ -671,9 +671,8 @@ mod tests {
         assert!(!c.net_config_for("external.example").connector.is_direct());
     }
 
-    /// Serve one `gophers://` request with the rustls test cert (a `localhost`
+    /// Serve one `gophers://` request with the test certificate (a `localhost`
     /// leaf under the test CA), answering `hello` and closing cleanly.
-    #[cfg(feature = "rustls-tls")]
     fn serve_gophers_once() -> u16 {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -682,10 +681,8 @@ mod tests {
             let Ok((mut sock, _)) = listener.accept() else {
                 return;
             };
-            let cfg = crate::proto::tls::rustls_tests::server_config();
-            let mut server = rustls::ServerConnection::new(cfg).unwrap();
-            {
-                let mut tls = rustls::Stream::new(&mut server, &mut sock);
+            // A client that rejects the certificate aborts the handshake.
+            if let Some(mut tls) = crate::tls::test_server::accept_trusted(&sock) {
                 let mut byte = [0u8; 1];
                 let mut line = Vec::new();
                 while tls.read(&mut byte).map(|n| n == 1).unwrap_or(false) {
@@ -695,8 +692,7 @@ mod tests {
                     }
                 }
                 let _ = tls.write_all(b"hello");
-                tls.conn.send_close_notify();
-                let _ = tls.flush();
+                let _ = tls.close();
             }
             crate::test_support::graceful_close(&mut sock);
         });
@@ -707,7 +703,6 @@ mod tests {
     /// fails by default, `-k` or `--cacert` makes it work, and a wrong
     /// `--pinnedpubkey` fails even with `-k` (previously every non-HTTP TLS leg
     /// hard-coded default verification and ignored all of these).
-    #[cfg(feature = "rustls-tls")]
     #[test]
     fn non_http_tls_honours_client_tls_settings() {
         let url = |port: u16| format!("gophers://localhost:{port}/");
@@ -728,7 +723,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rsurl-ca-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ca = dir.join("ca.pem");
-        std::fs::write(&ca, crate::proto::tls::rustls_tests::CA_CERT_PEM).unwrap();
+        std::fs::write(&ca, crate::tls::test_server::CA_CERT_PEM).unwrap();
         let port = serve_gophers_once();
         let body = Client::new()
             .ca_bundle(ca.to_str().unwrap())

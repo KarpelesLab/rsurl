@@ -1,10 +1,9 @@
-//! Types shared by every TLS backend (currently `purecrypto` and `rustls`).
+//! Crate-owned TLS types.
 //!
 //! Keeping a small backend-neutral surface here means consumer code never
-//! has to name a crate-specific TLS type, so flipping the `rustls-tls`
-//! feature switches the implementation transparently.
+//! has to name a `purecrypto` TLS type.
 
-/// Negotiated TLS protocol version, mapped from whichever backend ran the
+/// Negotiated TLS protocol version, mapped from the backend that ran the
 /// handshake. The `Debug` derive prints `TLSv1_3` / `TLSv1_2`, which is the
 /// form the verbose trace in `src/http.rs` already shows via `{v:?}`.
 ///

@@ -25,8 +25,8 @@ name = "rsurl"
 path = "src/bin/rsurl.rs"
 
 [features]
-# Default keeps the historical behaviour: a single TLS backend layered on
-# purecrypto, plus the SSH and BitTorrent stacks. An HTTP-only consumer can drop
+# Default: TLS on purecrypto (the only backend), plus the SSH and BitTorrent
+# stacks. An HTTP-only consumer can drop
 # both with `--no-default-features --features purecrypto-tls,idn`, which also
 # stops `puressh` from being pulled in at all.
 default = ["purecrypto-tls", "idn", "bittorrent", "ssh"]
@@ -40,18 +40,15 @@ bittorrent = []
 # HTTP-only build that doesn't want a full SSH client linked in. With the
 # feature off, `sftp`/`scp` URLs are rejected with `Error::UnsupportedScheme`.
 ssh = ["dep:puressh"]
-# Use purecrypto's TLS stack (purecrypto::tls). No additional deps.
+# The TLS stack (purecrypto::tls) — the only TLS backend, and required by every
+# native build (`src/tls/mod.rs` refuses to compile without it). No additional
+# deps. It stays a named feature so `--no-default-features` builds spell out
+# what they keep.
 purecrypto-tls = []
-# Use rustls 0.23 + ring instead. Enable with
-#   --no-default-features --features rustls-tls
-# When both `purecrypto-tls` and `rustls-tls` are active, rustls wins (see
-# the cfg cascade in src/tls/mod.rs). HTTP/3 always uses purecrypto's TLS
-# regardless of this feature, because the QUIC stack is bound to it.
-rustls-tls = ["dep:rustls", "dep:rustls-pemfile", "dep:cacrt"]
 # Internationalized Domain Name (IDN) support: normalise Unicode hostnames to
 # ASCII/punycode (UTS-46) before they hit DNS, the `Host:` header, and TLS SNI —
 # matching curl's default. On by default; build with `--no-default-features`
-# (plus a TLS backend) to drop both the code path and the `intl` dependency and
+# (plus `purecrypto-tls`) to drop both the code path and the `intl` dependency and
 # its Unicode tables. The runtime `--no-idn` flag / `Request::idn(false)` still
 # compile in either way (they no-op without this feature). `intl` is pure Rust
 # (no C, no transitive deps), so the no-C-toolchain guarantee is preserved.
@@ -78,8 +75,8 @@ ffi = []
 # Optional, only for the `json` feature (`Response::json`). Pure Rust, no C.
 serde = { version = "1", optional = true, default-features = false }
 serde_json = { version = "1", optional = true }
-# Required regardless of TLS backend: SHA1 + RNG (WebSocket, MQTT), X.509
-# parsing for verbose cert display, and the QUIC stack behind HTTP/3.
+# purecrypto: the TLS stack, SHA1 + RNG (WebSocket, MQTT), X.509 parsing for
+# verbose cert display, and the QUIC stack behind HTTP/3.
 # 0.6.8 adds the peer-certificate / close_notify accessors we use for HTTP/3
 # public-key pinning + SAN checks and TLS truncation detection.
 # 0.7.0 is the allocator-free-primitives release; its breaking changes are in
@@ -106,30 +103,15 @@ serde_json = { version = "1", optional = true }
 # (unix, windows, fullrust), not for `wasm32-unknown-unknown`. Only the
 # (wasm-gated) net/proto/tls stack uses it, so it lives in the
 # `cfg(not(wasm32))` target table below.
-# Embedded CA trust bundle (curated Mozilla-derived roots as static DER). The
-# purecrypto backend reaches it via `RootCertStore::with_embedded_roots()`;
-# the rustls backend needs the raw DER directly, so `cacrt` is pulled in as a
-# direct (optional) dependency only under `rustls-tls`. Same crate purecrypto
-# already embeds, so cargo dedups — no duplicated cert data. This is what lets
-# TLS verification work out of the box on every platform (notably Windows,
-# which has no Unix CA path) without reading the OS trust store.
-cacrt = { version = "0.1", optional = true }
+# The embedded CA trust bundle (curated Mozilla-derived roots as static DER,
+# the `cacrt` crate) comes in through purecrypto's
+# `RootCertStore::with_embedded_roots()`. This is what lets TLS verification
+# work out of the box on every platform (notably Windows, which has no Unix CA
+# path) without reading the OS trust store.
 # Zero out client private-key material (the `--key`/`--pass` bytes held in
 # `TlsOpts`) on drop, so a long-lived process doesn't leave decrypted key
 # bytes lingering in freed heap. Pure Rust, no C. NATIVE-ONLY (only the gated
 # TLS stack uses it) — see the `cfg(not(wasm32))` target table below.
-# rustls-tls backend. `ring` is selected explicitly so cross-platform builds
-# don't pull in cmake/nasm (which the default `aws-lc-rs` provider needs on
-# Windows). `tls12` is opt-in in rustls 0.23; we want it on for parity with
-# the purecrypto backend.
-# Capped below 0.23.48: that release deprecates the `ring` provider
-# (`crypto::ring::default_provider`, "no support for post-quantum algorithms")
-# and the provider-less `ClientConfig`/`ServerConfig` builders, leaving
-# aws-lc-rs (a C/asm build) as the only undeprecated provider. CI denies
-# warnings, so stay on the last release where `ring` is clean until the backend's
-# provider is decided.
-rustls = { version = ">=0.23.20, <0.23.48", optional = true, default-features = false, features = ["std", "ring", "tls12", "logging"] }
-rustls-pemfile = { version = "2", optional = true }
 # gzip / zlib / raw-deflate / zstd / brotli / lzw codecs. `compcol` is our own
 # pure-Rust compression collection; `std` enables the `io` adapter we use to
 # bound decompressed output via `LimitedDecoder`. The `zstd`, `brotli` and

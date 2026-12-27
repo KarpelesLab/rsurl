@@ -982,10 +982,7 @@ fn verify_peer_certificates(conn: &QuicConnection, req: &Request, pins: &[[u8; 3
 /// for HTTP/3.
 fn build_client(req: &Request) -> Result<QuicConnection> {
     // QUIC is built on `purecrypto::quic`, which in turn needs a
-    // `purecrypto::tls::Config` — so even when the `rustls-tls` feature has
-    // pointed the public `crate::tls::*` API at rustls, HTTP/3 still loads
-    // its trust anchors through purecrypto. Going through `pc_roots` directly
-    // sidesteps the active backend.
+    // `purecrypto::tls::Config`; its trust anchors come from `pc_roots`.
     // Honor the same TLS knobs as the HTTP/1.1+2 path's `tls_opts_from`, so a
     // user who sets `--capath` / `--crlfile` / `--ciphers` / `--tls13-ciphers`
     // gets the same protection over h3 as over h2. Fail closed: when

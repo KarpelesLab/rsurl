@@ -1,26 +1,17 @@
-//! Backend-neutral TLS client-auth and public-key-pinning helpers.
-//!
-//! Both TLS backends (`purecrypto` and `rustls`) share the pieces in here:
+//! TLS client-auth and public-key-pinning helpers.
 //!
 //! * **`--pinnedpubkey` parsing + checking** ([`parse_pinned_pubkey`],
 //!   [`spki_pin_matches`]). curl pins the SHA-256 of the server leaf
 //!   certificate's DER `SubjectPublicKeyInfo`; we extract the SPKI via
-//!   `purecrypto::x509` (always a dependency, regardless of which TLS backend
-//!   is active) so the check is identical on both backends.
-//! * **Client identity parsing** for the purecrypto backend
-//!   ([`load_cert_chain`], [`parse_signing_key`]). The rustls backend uses
-//!   `rustls-pemfile` for its own DER, but reuses the pin logic here.
+//!   `purecrypto::x509`.
+//! * **Client identity parsing** ([`load_cert_chain`], [`parse_signing_key`]).
 //!
 //! Everything here is a small, pure function so it can be unit-tested without
 //! standing up a TLS server.
 
 use crate::error::{Error, Result};
 
-// The purecrypto backend uses its own `SigningKey` enum; the cert-chain /
-// key-parsing helpers below are only compiled for that backend (the rustls
-// backend parses its own DER via `rustls-pemfile`). The pin / SPKI helpers and
-// the base64 decoder are always compiled — both backends share them.
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+#[cfg(feature = "purecrypto-tls")]
 use purecrypto::tls::SigningKey;
 
 /// Parse curl's `--pinnedpubkey` value into a list of 32-byte SHA-256 pins.
@@ -91,8 +82,7 @@ pub fn spki_pin_matches(leaf_der: &[u8], pins: &[[u8; 32]]) -> bool {
 }
 
 /// Compute SHA-256 of a leaf certificate's DER `SubjectPublicKeyInfo`, or
-/// `None` if the cert / public key cannot be parsed. Shared by both backends'
-/// pin check (purecrypto's x509 parser is always linked).
+/// `None` if the cert / public key cannot be parsed. Used by the pin check.
 pub fn leaf_spki_sha256(leaf_der: &[u8]) -> Option<[u8; 32]> {
     let cert = purecrypto::x509::Certificate::from_der(leaf_der.to_vec()).ok()?;
     // Hash the certificate's SubjectPublicKeyInfo exactly as it was encoded on
@@ -115,7 +105,7 @@ pub enum PostHandshakeDecision {
     NoCallback,
 }
 
-/// Shared post-handshake trust policy for the TCP TLS backends, encoding the
+/// Shared post-handshake trust policy for the TCP TLS paths, encoding the
 /// ordering that finding-1 requires: public-key **pinning is enforced first and
 /// unconditionally** (a mismatch fails closed), and only *then* is a
 /// caller-owned verify callback consulted. This guarantees a configured pin is
@@ -164,7 +154,7 @@ pub fn enforce_pins_then_callback(
 /// TLS-4: return `true` if the server leaf certificate has at least one
 /// Subject Alternative Name. Used by the purecrypto backend to reject a
 /// SAN-less leaf (which would otherwise fall back to deprecated Common Name
-/// matching — rejected by webpki/browsers and the rustls backend).
+/// matching — rejected by webpki and browsers).
 ///
 /// The question is whether the **extension is present**, not whether it holds
 /// any hostname: purecrypto's [`subject_alt_names`] surfaces only the
@@ -186,11 +176,8 @@ pub fn enforce_pins_then_callback(
 /// [`subject_alt_names`]: purecrypto::x509::Certificate::subject_alt_names
 /// [`has_subject_alt_name`]: purecrypto::x509::Certificate::has_subject_alt_name
 //
-// Called by the purecrypto TLS backend (the rustls/webpki verifier already
-// rejects SAN-less leaves) AND by the always-compiled HTTP/3 path, which runs
-// the same post-handshake check over QUIC regardless of the active TLS
-// backend — so this is not gated to a backend. The body only uses
-// `purecrypto::x509`, which is always linked.
+// Called by the TLS backend AND by the HTTP/3 path, which runs the same
+// post-handshake check over QUIC.
 pub fn leaf_has_san(leaf_der: &[u8]) -> bool {
     let Ok(cert) = purecrypto::x509::Certificate::from_der(leaf_der.to_vec()) else {
         return true; // re-parse failure: don't mask an already-verified chain
@@ -249,7 +236,7 @@ pub fn cipher_names_to_ids(spec: &str) -> Result<Vec<u16>> {
 /// Load a PEM certificate chain (one or more `CERTIFICATE` blocks, leaf first)
 /// into DER, mirroring purecrypto's own `s_client` loader. Used by the
 /// purecrypto backend for `-E`/`--cert` in PEM form.
-#[cfg(any(test, all(feature = "purecrypto-tls", not(feature = "rustls-tls"))))]
+#[cfg(feature = "purecrypto-tls")]
 pub fn load_cert_chain(pem: &str) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for block in crate::tls::pc_roots::pem_blocks(pem) {
@@ -266,7 +253,7 @@ pub fn load_cert_chain(pem: &str) -> Result<Vec<Vec<u8>>> {
 }
 
 /// Load a single DER certificate as a one-entry chain (curl `--cert-type DER`).
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+#[cfg(feature = "purecrypto-tls")]
 pub fn load_cert_chain_der(der: &[u8]) -> Result<Vec<Vec<u8>>> {
     // Validate it parses as an X.509 cert so a bad file fails early rather
     // than during the handshake.
@@ -280,7 +267,7 @@ pub fn load_cert_chain_der(der: &[u8]) -> Result<Vec<Vec<u8>>> {
 /// is set, the encrypted PKCS#8 variants are tried first (Ed25519 / RSA;
 /// purecrypto exposes no encrypted-ECDSA loader, so an encrypted ECDSA key is
 /// reported as unsupported).
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+#[cfg(feature = "purecrypto-tls")]
 pub fn parse_signing_key(pem: &str, pass: Option<&str>) -> Result<SigningKey> {
     use purecrypto::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
     use purecrypto::rsa::BoxedRsaPrivateKey;
@@ -332,7 +319,7 @@ pub fn parse_signing_key(pem: &str, pass: Option<&str>) -> Result<SigningKey> {
 /// Parse a DER private key (curl `--key-type DER`). Tries Ed25519, ECDSA SEC1,
 /// then RSA (PKCS#8, then PKCS#1). Encrypted DER (PKCS#8) is supported for
 /// Ed25519/RSA when `pass` is given.
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+#[cfg(feature = "purecrypto-tls")]
 pub fn parse_signing_key_der(der: &[u8], pass: Option<&str>) -> Result<SigningKey> {
     use purecrypto::ec::{BoxedEcdsaPrivateKey, Ed25519PrivateKey};
     use purecrypto::rsa::BoxedRsaPrivateKey;
@@ -457,8 +444,8 @@ pub(crate) fn tests_support_ed25519_leaf() -> (Vec<u8>, String) {
 /// Build a deterministic self-signed Ed25519 leaf with NO Subject Alternative
 /// Name (an empty `dns_names` slice omits the SAN extension entirely — see
 /// purecrypto's `legacy_extensions`). Used to exercise the TLS-4 SAN-less
-/// rejection path. Only the purecrypto backend exercises `leaf_has_san`.
-#[cfg(all(test, feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+/// rejection path.
+#[cfg(all(test, feature = "purecrypto-tls"))]
 pub(crate) fn tests_support_ed25519_leaf_no_san() -> Vec<u8> {
     use purecrypto::ec::Ed25519PrivateKey;
     use purecrypto::x509::{CertSigner, Certificate, DistinguishedName, Time, Validity};
@@ -480,7 +467,7 @@ pub(crate) fn tests_support_ed25519_leaf_no_san() -> Vec<u8> {
 /// is SAN-bearing, but `Certificate::subject_alt_names` (dNSName-only) reports
 /// an empty list for it, which is exactly the case `leaf_has_san` must not
 /// mistake for "no SAN".
-#[cfg(all(test, feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+#[cfg(all(test, feature = "purecrypto-tls"))]
 pub(crate) fn tests_support_ed25519_leaf_ip_san() -> Vec<u8> {
     use purecrypto::ec::Ed25519PrivateKey;
     use purecrypto::x509::{
@@ -599,10 +586,10 @@ mod tests {
 
     use super::tests_support_ed25519_leaf as test_ed25519_leaf;
 
-    #[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+    #[cfg(feature = "purecrypto-tls")]
     use super::tests_support_ed25519_leaf_no_san as test_ed25519_leaf_no_san;
 
-    #[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+    #[cfg(feature = "purecrypto-tls")]
     #[test]
     fn leaf_has_san_distinguishes_present_and_absent() {
         // TLS-4: a leaf with a SAN ("localhost") is accepted; a leaf with no
@@ -648,7 +635,7 @@ mod tests {
         assert!(spki_pin_matches(&leaf_der, &[wrong, pin]));
     }
 
-    #[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+    #[cfg(feature = "purecrypto-tls")]
     #[test]
     fn parse_ed25519_key_pem() {
         let (_leaf, key_pem) = test_ed25519_leaf();
@@ -663,7 +650,7 @@ mod tests {
         .is_err());
     }
 
-    #[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+    #[cfg(feature = "purecrypto-tls")]
     #[test]
     fn cert_chain_from_pem_round_trips() {
         use purecrypto::x509::Certificate;

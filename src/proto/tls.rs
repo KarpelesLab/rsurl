@@ -4,17 +4,16 @@
 //! other machine — TLS is invisible to the driver, and the same `TlsClient`
 //! works under both the blocking and async drivers.
 //!
-//! This is the composition the sans-IO pattern buys us: rustls
-//! (`ClientConnection`) and purecrypto's TLS are themselves buffer state
-//! machines, so a thin [`TlsEngine`] adapter over the active backend lets TLS
-//! carry HTTP/1, HTTP/2, WebSocket, etc., with no socket logic of its own.
+//! This is the composition the sans-IO pattern buys us: purecrypto's TLS
+//! `Connection` is itself a buffer state machine, so a thin [`TlsEngine`]
+//! adapter over it lets TLS carry HTTP/1, HTTP/2, WebSocket, etc., with no
+//! socket logic of its own.
 //!
-//! This module lands the composition (proven through the real blocking driver
-//! with a deterministic mock engine) plus the real [`RustlsEngine`] and
-//! [`PurecryptoEngine`] adapters — proven with full in-memory handshakes
-//! (rustls client↔server, and purecrypto client↔rustls server cross-backend)
-//! carrying an HTTP/1.1 exchange. Wiring these into the connect path (so a
-//! configured engine is built without a socket) is the next increment.
+//! This module holds the composition (proven through the real blocking driver
+//! with a deterministic mock engine) plus the real [`PurecryptoEngine`]
+//! adapter — proven with full in-memory handshakes against a purecrypto server
+//! carrying an HTTP/1.1 exchange. `crate::tls::build_client_engine` builds a
+//! configured engine without a socket.
 
 use std::time::Instant;
 
@@ -23,7 +22,7 @@ use crate::io::Machine;
 
 /// Negotiated TLS parameters a [`TlsEngine`] surfaces after the handshake, so a
 /// frontend can populate its own TLS-info type ([`crate::http::TlsInfo`])
-/// without depending on the active backend. All fields hold their default
+/// without depending on the backend. All fields hold their default
 /// ("unknown"/empty) value until the handshake completes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TlsParams {
@@ -40,9 +39,7 @@ pub(crate) struct TlsParams {
 /// The sans-IO half of a TLS connection: a pure in-memory state machine that
 /// converts between ciphertext (on the wire) and plaintext (the application).
 ///
-/// Both supported backends expose exactly these operations — rustls via
-/// `read_tls`/`process_new_packets`/`writer`/`reader`/`write_tls`, purecrypto
-/// via its `Connection` equivalents. The outbound (encrypt) path is in-memory
+/// purecrypto's `Connection` exposes exactly these operations. The outbound (encrypt) path is in-memory
 /// buffering and therefore infallible, so it composes with the infallible
 /// [`Machine::poll_transmit`]; only the inbound (decrypt) path, which can see a
 /// malformed record, returns a `Result`.
@@ -189,151 +186,12 @@ impl<E: TlsEngine, M: Machine> Machine for TlsClient<E, M> {
     }
 }
 
-/// The real [`TlsEngine`] over rustls's `ClientConnection`, which is itself a
-/// sans-IO buffer state machine (`read_tls`/`process_new_packets`/`write_tls`/
-/// `reader`/`writer`). Available with the `rustls-tls` backend. Construction of
-/// a configured `ClientConnection` (verification, SNI, ALPN, client auth) is
-/// factored out of the connect path in the wiring increment; this adapter only
-/// drives an already-built engine.
-#[cfg(feature = "rustls-tls")]
-pub(crate) struct RustlsEngine {
-    conn: rustls::ClientConnection,
-    /// Decrypted plaintext moved out of rustls while feeding. rustls refuses
-    /// further `read_tls` ("received plaintext buffer full") once more than
-    /// 16 KiB of plaintext sits unread, which one inbound batch can exceed
-    /// (the tail of a record carried over + more whole records), so feeding
-    /// drains it here to honour the consume-all `feed_incoming` contract.
-    plaintext: Vec<u8>,
-    /// The peer sent `close_notify` (reported by `process_new_packets`).
-    peer_closed: bool,
-}
-
-#[cfg(feature = "rustls-tls")]
-impl RustlsEngine {
-    pub(crate) fn new(conn: rustls::ClientConnection) -> RustlsEngine {
-        RustlsEngine {
-            conn,
-            plaintext: Vec::new(),
-            peer_closed: false,
-        }
-    }
-
-    /// Move any plaintext rustls has decrypted into our own buffer.
-    fn spill_plaintext(&mut self) -> Result<()> {
-        use std::io::Read;
-        let mut chunk = [0u8; 16 * 1024];
-        loop {
-            match self.conn.reader().read(&mut chunk) {
-                Ok(0) => return Ok(()),
-                Ok(n) => self.plaintext.extend_from_slice(&chunk[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-                Err(e) => return Err(crate::error::Error::Io(e)),
-            }
-        }
-    }
-}
-
-#[cfg(feature = "rustls-tls")]
-impl TlsEngine for RustlsEngine {
-    fn is_handshaking(&self) -> bool {
-        self.conn.is_handshaking()
-    }
-
-    fn feed_incoming(&mut self, mut ciphertext: &[u8]) -> Result<()> {
-        // Read ciphertext records into the engine and process them. `read_tls`
-        // may take less than offered when its internal buffer fills, so loop,
-        // spilling decrypted plaintext after each step so rustls's bounded
-        // plaintext buffer never fills mid-batch.
-        while !ciphertext.is_empty() {
-            let used = self
-                .conn
-                .read_tls(&mut ciphertext)
-                .map_err(crate::error::Error::Io)?;
-            if used == 0 {
-                break;
-            }
-            let state = self
-                .conn
-                .process_new_packets()
-                .map_err(|e| crate::error::Error::Io(std::io::Error::other(format!("tls: {e}"))))?;
-            if state.peer_has_closed() {
-                self.peer_closed = true;
-            }
-            if state.plaintext_bytes_to_read() > 0 {
-                self.spill_plaintext()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn drain_outgoing(&mut self, out: &mut Vec<u8>) {
-        // Writing pending ciphertext into a Vec never fails.
-        while self.conn.wants_write() {
-            let _ = self.conn.write_tls(out);
-        }
-    }
-
-    fn read_plaintext(&mut self, dst: &mut [u8]) -> Result<usize> {
-        use std::io::Read;
-        // Spilled plaintext comes first: it precedes anything still in rustls.
-        if !self.plaintext.is_empty() {
-            let n = dst.len().min(self.plaintext.len());
-            dst[..n].copy_from_slice(&self.plaintext[..n]);
-            self.plaintext.drain(..n);
-            return Ok(n);
-        }
-        match self.conn.reader().read(dst) {
-            Ok(n) => Ok(n),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(0),
-            Err(e) => Err(crate::error::Error::Io(e)),
-        }
-    }
-
-    fn write_plaintext(&mut self, plaintext: &[u8]) {
-        use std::io::Write;
-        // Buffered into the engine; emitted as ciphertext by `drain_outgoing`.
-        let _ = self.conn.writer().write_all(plaintext);
-    }
-
-    fn tls_params(&self) -> TlsParams {
-        use crate::tls::ProtocolVersion;
-        TlsParams {
-            version: self.conn.protocol_version().map(|v| match v {
-                rustls::ProtocolVersion::TLSv1_2 => ProtocolVersion::TLSv1_2,
-                rustls::ProtocolVersion::TLSv1_3 => ProtocolVersion::TLSv1_3,
-                other => ProtocolVersion::Other(u16::from(other)),
-            }),
-            cipher_suite: self
-                .conn
-                .negotiated_cipher_suite()
-                .map(|cs| u16::from(cs.suite())),
-            alpn: self.conn.alpn_protocol().map(|p| p.to_vec()),
-            peer_certificates: self
-                .conn
-                .peer_certificates()
-                .map(|certs| certs.iter().map(|c| c.to_vec()).collect())
-                .unwrap_or_default(),
-        }
-    }
-
-    fn received_close_notify(&self) -> bool {
-        self.peer_closed
-    }
-}
-
-/// The real [`TlsEngine`] over purecrypto's sans-IO `Connection`. Available with
-/// the `purecrypto-tls` backend (the default). Unlike rustls, purecrypto's
-/// handshake is *advanced* by `feed` (which runs `process_new_packets` and
-/// queues the next flight) and *reported* by `handshake()` — so we feed, then
-/// refresh a cached completion flag, and never loop on `handshake()` (which
-/// would spin on `WantWrite` since it only reports queued output).
-///
-/// When both TLS backends are compiled in (`--all-features`), `build_client_engine`
-/// picks rustls (the cfg cascade), so the library never constructs this engine —
-/// but it stays compiled because the cross-backend tests (purecrypto client ↔
-/// rustls server) exercise it. Hence the conditional dead-code allow.
+/// The real [`TlsEngine`] over purecrypto's sans-IO `Connection`. purecrypto's
+/// handshake is *advanced* by `feed` (which processes the records and queues
+/// the next flight) and *reported* by `handshake()` — so we feed, then refresh
+/// a cached completion flag, and never loop on `handshake()` (which would spin
+/// on `WantWrite` since it only reports queued output).
 #[cfg(feature = "purecrypto-tls")]
-#[cfg_attr(feature = "rustls-tls", allow(dead_code))]
 pub(crate) struct PurecryptoEngine {
     conn: purecrypto::tls::Connection,
     /// Inbound wire that `feed` did not consume yet (it takes only a prefix).
@@ -344,13 +202,11 @@ pub(crate) struct PurecryptoEngine {
 }
 
 #[cfg(feature = "purecrypto-tls")]
-#[cfg_attr(feature = "rustls-tls", allow(dead_code))]
 fn pc_err(e: impl std::fmt::Debug) -> crate::error::Error {
     crate::error::Error::Io(std::io::Error::other(format!("tls: {e:?}")))
 }
 
 #[cfg(feature = "purecrypto-tls")]
-#[cfg_attr(feature = "rustls-tls", allow(dead_code))]
 impl PurecryptoEngine {
     pub(crate) fn new(conn: purecrypto::tls::Connection) -> Result<PurecryptoEngine> {
         // `Connection::client` already queues the ClientHello, popped by the
@@ -607,226 +463,16 @@ mod tests {
     }
 }
 
-/// Real-crypto proof for [`RustlsEngine`]: a full in-memory rustls handshake
-/// (client engine ↔ server engine, no socket) carrying an HTTP/1.1 exchange
-/// through the layered [`TlsClient`]. The test cert/key are an `openssl`-
-/// generated self-signed pair valid until 2126 (embedded, so no cert-gen
-/// dependency and no C toolchain — respecting the crate's no-C guarantee).
-#[cfg(all(test, feature = "rustls-tls"))]
-pub(crate) mod rustls_tests {
-    use std::io::{Read, Write};
-    use std::sync::Arc;
-
-    use rustls::pki_types::ServerName;
-    use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
-
-    use super::*;
-    use crate::proto::http1::{ClientExchange, Event};
-
-    // A test CA (trusted by the client) and a `localhost` leaf signed by it
-    // (presented by the server). Using the CA cert itself as an end-entity is
-    // rejected by webpki (`CaUsedAsEndEntity`), so a real chain is required.
-    pub(crate) const CA_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
-MIIBhzCCAS2gAwIBAgIUEJAJGguFhUu6Wi64F9FYb6oJ9bkwCgYIKoZIzj0EAwIw
-GDEWMBQGA1UEAwwNcnN1cmwtdGVzdC1jYTAgFw0yNjA2MjEyMzI2MjFaGA8yMTI2
-MDUyODIzMjYyMVowGDEWMBQGA1UEAwwNcnN1cmwtdGVzdC1jYTBZMBMGByqGSM49
-AgEGCCqGSM49AwEHA0IABGvezLhNMu/DJw3ClBkhcK571eQz/QctqGAf1whkMiXf
-Sj46b9bBymWIV706DP/x2nXzSJgiXTv9rnTli35el0CjUzBRMB0GA1UdDgQWBBQU
-AOFhWcYfxuM+R86kRFZWr/KATzAfBgNVHSMEGDAWgBQUAOFhWcYfxuM+R86kRFZW
-r/KATzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIBWUfubWKWST
-arQvZPn0jqXOwKG0x+xYs5UtcjVf3vOiAiEAlxoTAAh0nVLMrmTsnJXD131iPHz7
-Uk3Wt1xw1blCE/8=
------END CERTIFICATE-----
-";
-
-    pub(crate) const LEAF_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
-MIIBuDCCAV2gAwIBAgIUcMudt8JBWAsDX8h+3CC46SiY14EwCgYIKoZIzj0EAwIw
-GDEWMBQGA1UEAwwNcnN1cmwtdGVzdC1jYTAgFw0yNjA2MjEyMzI2MjFaGA8yMTI2
-MDUyODIzMjYyMVowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYI
-KoZIzj0DAQcDQgAEuBVdUYNtZqpWDO9h4nw0HF9sTKT3R7p/WJYsNgIfeO4hi/AM
-9x+n7MP1tYi6zPlfR6qG/ZbEJLFDzZShfHPc/KOBhjCBgzAUBgNVHREEDTALggls
-b2NhbGhvc3QwCQYDVR0TBAIwADALBgNVHQ8EBAMCB4AwEwYDVR0lBAwwCgYIKwYB
-BQUHAwEwHQYDVR0OBBYEFAAZvjmK2EXoiEDqFV3wFGMS8GBJMB8GA1UdIwQYMBaA
-FBQA4WFZxh/G4z5HzqREVlav8oBPMAoGCCqGSM49BAMCA0kAMEYCIQCPQPF3G07F
-EhDmMDPLFGbF/ZdfuDFfBN6Sjs3DuIgSXAIhAMGqymq6vFwXRbvrhbGljFfJQjtz
-98VOQz3xfzdRnPC2
------END CERTIFICATE-----
-";
-
-    const LEAF_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg8mp/gpytQtzNMwlE
-fXfhylHGgcKzHtmkPeil9MKfoSyhRANCAAS4FV1Rg21mqlYM72HifDQcX2xMpPdH
-un9Yliw2Ah947iGL8Az3H6fsw/W1iLrM+V9Hqob9lsQksUPNlKF8c9z8
------END PRIVATE KEY-----
-";
-
-    pub(crate) fn server_config() -> Arc<ServerConfig> {
-        let certs = rustls_pemfile::certs(&mut LEAF_CERT_PEM.as_bytes())
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .unwrap();
-        let key = rustls_pemfile::private_key(&mut LEAF_KEY_PEM.as_bytes())
-            .unwrap()
-            .unwrap();
-        Arc::new(
-            ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap(),
-        )
-    }
-
-    fn client_conn() -> ClientConnection {
-        let mut roots = RootCertStore::empty();
-        for c in rustls_pemfile::certs(&mut CA_CERT_PEM.as_bytes()) {
-            roots.add(c.unwrap()).unwrap();
-        }
-        let config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let name = ServerName::try_from("localhost").unwrap();
-        ClientConnection::new(Arc::new(config), name).unwrap()
-    }
-
-    #[test]
-    fn real_rustls_handshake_carries_http_exchange() {
-        let req =
-            ClientExchange::encode_request("GET", "/", &[("Host".into(), "localhost".into())], b"");
-        let mut client = TlsClient::new(
-            RustlsEngine::new(client_conn()),
-            ClientExchange::new("GET", req),
-        );
-        let mut server = ServerConnection::new(server_config()).unwrap();
-
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nhello rustls";
-        let mut server_req = Vec::new();
-        let mut replied = false;
-
-        // Shuttle ciphertext both ways until the client decodes the response.
-        for _ in 0..64 {
-            // client -> server
-            let mut c2s = Vec::new();
-            while client.poll_transmit(&mut c2s) {}
-            let mut cur = &c2s[..];
-            while !cur.is_empty() {
-                let used = server.read_tls(&mut cur).unwrap();
-                if used == 0 {
-                    break;
-                }
-                server.process_new_packets().unwrap();
-            }
-
-            // Server app logic: collect the request, reply once it's complete.
-            if !server.is_handshaking() {
-                let mut tmp = [0u8; 4096];
-                loop {
-                    match server.reader().read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => server_req.extend_from_slice(&tmp[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => panic!("server read: {e}"),
-                    }
-                }
-                if !replied && server_req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    server.writer().write_all(response).unwrap();
-                    replied = true;
-                }
-            }
-
-            // server -> client
-            let mut s2c = Vec::new();
-            while server.wants_write() {
-                server.write_tls(&mut s2c).unwrap();
-            }
-            if !s2c.is_empty() {
-                client.handle_input(&s2c).unwrap();
-            }
-
-            if let Some(Event::Response { head, body }) = client.poll_event() {
-                assert_eq!(head.status, 200);
-                assert_eq!(body, b"hello rustls");
-                return;
-            }
-        }
-        panic!("TLS exchange did not complete within the iteration budget");
-    }
-
-    /// A single inbound batch holding several full records decrypts to more
-    /// than rustls's 16 KiB received-plaintext limit. The engine must spill it
-    /// rather than fail `read_tls` with "received plaintext buffer full".
-    #[test]
-    fn large_inbound_batch_does_not_overflow_rustls_plaintext_buffer() {
-        let req =
-            ClientExchange::encode_request("GET", "/", &[("Host".into(), "localhost".into())], b"");
-        let mut client = TlsClient::new(
-            RustlsEngine::new(client_conn()),
-            ClientExchange::new("GET", req),
-        );
-        let mut server = ServerConnection::new(server_config()).unwrap();
-
-        // Let the test server queue the whole response in one go.
-        server.set_buffer_limit(None);
-        let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
-        let mut response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-            payload.len()
-        )
-        .into_bytes();
-        response.extend_from_slice(&payload);
-        let mut server_req = Vec::new();
-        let mut replied = false;
-
-        for _ in 0..64 {
-            let mut c2s = Vec::new();
-            while client.poll_transmit(&mut c2s) {}
-            let mut cur = &c2s[..];
-            while !cur.is_empty() {
-                if server.read_tls(&mut cur).unwrap() == 0 {
-                    break;
-                }
-                server.process_new_packets().unwrap();
-            }
-            if !server.is_handshaking() {
-                let mut tmp = [0u8; 4096];
-                loop {
-                    match server.reader().read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => server_req.extend_from_slice(&tmp[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => panic!("server read: {e}"),
-                    }
-                }
-                if !replied && server_req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    server.writer().write_all(&response).unwrap();
-                    replied = true;
-                }
-            }
-            // All pending server records (≈ 64 KiB) arrive in ONE batch.
-            let mut s2c = Vec::new();
-            while server.wants_write() {
-                server.write_tls(&mut s2c).unwrap();
-            }
-            if !s2c.is_empty() {
-                client
-                    .handle_input(&s2c)
-                    .expect("large batch must not overflow");
-            }
-            if let Some(Event::Response { head, body }) = client.poll_event() {
-                assert_eq!(head.status, 200);
-                assert_eq!(body, payload);
-                return;
-            }
-        }
-        panic!("TLS exchange did not complete within the iteration budget");
-    }
-}
-
-/// Real-engine proof for [`PurecryptoEngine`] that needs no peer: a genuine
-/// purecrypto client emits a well-formed TLS ClientHello through the adapter.
-/// Covers the purecrypto-only lanes (http-only / default); the full handshake
-/// is proven cross-backend against a rustls server when both backends are on.
+/// Real-engine proofs for [`PurecryptoEngine`]: a genuine purecrypto client
+/// driven through the adapter and the layered [`TlsClient`], entirely in memory
+/// (no socket), against the purecrypto server of
+/// [`crate::tls::test_server`].
 #[cfg(all(test, feature = "purecrypto-tls"))]
 mod purecrypto_tests {
     use super::*;
+    use crate::proto::http1::{ClientExchange, Event};
+    use crate::tls::test_server::{TestServer, CA_CERT_PEM};
+    use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
 
     #[test]
     fn purecrypto_adapter_emits_client_hello() {
@@ -847,109 +493,120 @@ mod purecrypto_tests {
         assert_eq!(out[0], 0x16, "record content type should be handshake");
         assert_eq!(out[5], 0x01, "handshake message type should be ClientHello");
     }
-}
 
-/// Cross-backend interop proof: a real purecrypto **client** ([`PurecryptoEngine`])
-/// completes a full TLS handshake against a real rustls **server** and carries an
-/// HTTP/1.1 exchange through the layered [`TlsClient`] — entirely in memory.
-/// Runs only when both backends are compiled (the `--all-features` CI lane), and
-/// doubles as a cross-stack interoperability check.
-#[cfg(all(test, feature = "purecrypto-tls", feature = "rustls-tls"))]
-mod cross_backend_tests {
-    use std::io::{Read, Write};
-
-    use rustls::ServerConnection;
-
-    use super::*;
-    use crate::proto::http1::{ClientExchange, Event};
-
-    #[test]
-    fn purecrypto_client_against_rustls_server() {
-        // purecrypto client trusting the test CA.
+    /// A client engine that verifies the server against the test CA.
+    fn verifying_engine() -> PurecryptoEngine {
         let mut roots = purecrypto::tls::RootCertStore::new();
-        roots.add_pem(super::rustls_tests::CA_CERT_PEM).unwrap();
+        roots.add_pem(CA_CERT_PEM).unwrap();
         let cfg = purecrypto::tls::Config::builder()
             .roots(roots)
             .server_name("localhost")
             .rng(std::sync::Arc::new(purecrypto::rng::OsRng))
             .build();
-        let client_conn = purecrypto::tls::Connection::client(&cfg).unwrap();
+        PurecryptoEngine::new(purecrypto::tls::Connection::client(&cfg).unwrap()).unwrap()
+    }
 
+    /// Shuttle ciphertext between `engine` (carrying one HTTP/1.1 GET through
+    /// [`TlsClient`]) and an in-memory server accepting `min..=max`, which
+    /// answers the request with `response`. Everything the server has queued
+    /// reaches the client as ONE `handle_input` batch. Returns the decoded
+    /// status and body.
+    fn exchange(
+        engine: PurecryptoEngine,
+        (min, max): (crate::tls::ProtocolVersion, crate::tls::ProtocolVersion),
+        response: &[u8],
+    ) -> (u16, Vec<u8>) {
         let req =
             ClientExchange::encode_request("GET", "/", &[("Host".into(), "localhost".into())], b"");
-        let mut client = TlsClient::new(
-            PurecryptoEngine::new(client_conn).unwrap(),
-            ClientExchange::new("GET", req),
-        );
-        let mut server = ServerConnection::new(super::rustls_tests::server_config()).unwrap();
+        let mut client = TlsClient::new(engine, ClientExchange::new("GET", req));
+        let mut server = TestServer::new(min, max, false).connection();
 
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\ninterop ok";
         let mut server_req = Vec::new();
         let mut replied = false;
-
         for _ in 0..64 {
             // client -> server
             let mut c2s = Vec::new();
             while client.poll_transmit(&mut c2s) {}
             let mut cur = &c2s[..];
             while !cur.is_empty() {
-                let used = server.read_tls(&mut cur).unwrap();
-                if used == 0 {
-                    break;
-                }
-                server.process_new_packets().unwrap();
+                let used = server.feed(cur).unwrap();
+                assert_ne!(used, 0, "server engine refused input");
+                cur = &cur[used..];
             }
 
-            if !server.is_handshaking() {
-                let mut tmp = [0u8; 4096];
-                loop {
-                    match server.reader().read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => server_req.extend_from_slice(&tmp[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => panic!("server read: {e}"),
-                    }
-                }
+            // Server app logic: collect the request, reply once it's complete.
+            if matches!(
+                server.handshake().unwrap(),
+                purecrypto::tls::HandshakeStatus::Complete
+            ) {
+                server_req.extend_from_slice(&server.recv().unwrap());
                 if !replied && server_req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    server.writer().write_all(response).unwrap();
+                    server.send(response).unwrap();
                     replied = true;
                 }
             }
 
             // server -> client
             let mut s2c = Vec::new();
-            while server.wants_write() {
-                server.write_tls(&mut s2c).unwrap();
+            loop {
+                let rec = server.pop().unwrap();
+                if rec.is_empty() {
+                    break;
+                }
+                s2c.extend_from_slice(&rec);
             }
             if !s2c.is_empty() {
                 client.handle_input(&s2c).unwrap();
             }
 
             if let Some(Event::Response { head, body }) = client.poll_event() {
-                assert_eq!(head.status, 200);
-                assert_eq!(body, b"interop ok");
-                return;
+                return (head.status, body);
             }
         }
-        panic!("cross-backend TLS exchange did not complete");
+        panic!("TLS exchange did not complete within the iteration budget");
     }
-}
 
-/// Connect-wiring proof: the real backend config path
-/// (`crate::tls::build_client_engine`) yields a working sans-IO engine that
-/// completes a TLS handshake and carries an HTTP/1.1 exchange through
-/// [`TlsClient`] against an in-memory rustls server. Under `--all-features` the
-/// active backend is rustls, so this exercises [`RustlsEngine`] end to end from
-/// the crate's own configuration code.
-#[cfg(all(test, feature = "rustls-tls"))]
-mod connect_wiring_tests {
-    use std::io::{Read, Write};
+    /// A full handshake — certificate chain verified against the test CA — on
+    /// each protocol version, carrying an HTTP/1.1 exchange.
+    #[test]
+    fn real_handshake_carries_http_exchange() {
+        for v in [TLSv1_2, TLSv1_3] {
+            let (status, body) = exchange(
+                verifying_engine(),
+                (v, v),
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhello pctls",
+            );
+            assert_eq!(
+                (status, body.as_slice()),
+                (200, &b"hello pctls"[..]),
+                "{v:?}"
+            );
+        }
+    }
 
-    use rustls::ServerConnection;
+    /// A single inbound batch holding several full records (64 KiB of
+    /// plaintext, well past one 16 KiB record) must be taken whole: the
+    /// engine's `feed` consumes a prefix per call, and `feed_incoming` has to
+    /// honour its consume-all contract.
+    #[test]
+    fn large_inbound_batch_is_consumed_whole() {
+        let payload: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&payload);
+        for v in [TLSv1_2, TLSv1_3] {
+            let (status, body) = exchange(verifying_engine(), (v, v), &response);
+            assert_eq!(status, 200, "{v:?}");
+            assert_eq!(body, payload, "{v:?}");
+        }
+    }
 
-    use super::*;
-    use crate::proto::http1::{ClientExchange, Event};
-
+    /// Connect-wiring proof: the crate's own configuration path
+    /// (`crate::tls::build_client_engine`) yields a working sans-IO engine that
+    /// completes a handshake and carries an HTTP/1.1 exchange.
     #[test]
     fn engine_from_build_client_engine_completes_handshake() {
         // `-k`-style: skip chain validation so the test need not thread the test
@@ -959,54 +616,11 @@ mod connect_wiring_tests {
         let mut opts = crate::tls::TlsOpts::verifying();
         opts.verify = false;
         let engine = crate::tls::build_client_engine("localhost", &mut opts).unwrap();
-
-        let req =
-            ClientExchange::encode_request("GET", "/", &[("Host".into(), "localhost".into())], b"");
-        let mut client = TlsClient::new(engine, ClientExchange::new("GET", req));
-        let mut server = ServerConnection::new(super::rustls_tests::server_config()).unwrap();
-
-        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwired";
-        let mut server_req = Vec::new();
-        let mut replied = false;
-        for _ in 0..64 {
-            let mut c2s = Vec::new();
-            while client.poll_transmit(&mut c2s) {}
-            let mut cur = &c2s[..];
-            while !cur.is_empty() {
-                let used = server.read_tls(&mut cur).unwrap();
-                if used == 0 {
-                    break;
-                }
-                server.process_new_packets().unwrap();
-            }
-            if !server.is_handshaking() {
-                let mut tmp = [0u8; 4096];
-                loop {
-                    match server.reader().read(&mut tmp) {
-                        Ok(0) => break,
-                        Ok(n) => server_req.extend_from_slice(&tmp[..n]),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                        Err(e) => panic!("server read: {e}"),
-                    }
-                }
-                if !replied && server_req.windows(4).any(|w| w == b"\r\n\r\n") {
-                    server.writer().write_all(response).unwrap();
-                    replied = true;
-                }
-            }
-            let mut s2c = Vec::new();
-            while server.wants_write() {
-                server.write_tls(&mut s2c).unwrap();
-            }
-            if !s2c.is_empty() {
-                client.handle_input(&s2c).unwrap();
-            }
-            if let Some(Event::Response { head, body }) = client.poll_event() {
-                assert_eq!(head.status, 200);
-                assert_eq!(body, b"wired");
-                return;
-            }
-        }
-        panic!("handshake/exchange did not complete");
+        let (status, body) = exchange(
+            engine,
+            (TLSv1_2, TLSv1_3),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwired",
+        );
+        assert_eq!((status, body.as_slice()), (200, &b"wired"[..]));
     }
 }

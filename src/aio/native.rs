@@ -821,16 +821,15 @@ mod tests {
     }
 }
 
-/// Async `https://` / `wss://` against an in-process rustls server presenting a
+/// Async `https://` / `wss://` against an in-process TLS server presenting a
 /// `localhost` leaf signed by a private test CA: the TLS options of
 /// [`Request`] / [`TlsOptions`](super::TlsOptions) must actually reach the
 /// handshake (they used to be ignored: every async connection hard-coded
 /// default verification).
 ///
 /// Driven by a tiny blocking [`Runtime`] (each future completes on its first
-/// poll), so these run without `tokio-rt`, under any feature set that has the
-/// rustls backend the test server needs.
-#[cfg(all(test, feature = "rustls-tls"))]
+/// poll), so these run without `tokio-rt`.
+#[cfg(all(test, feature = "purecrypto-tls"))]
 mod tls_tests {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -842,7 +841,7 @@ mod tls_tests {
     use super::super::{TlsOptions, WebSocket, WsMessage};
     use super::*;
     use crate::io::runtime::AsyncConn;
-    use crate::proto::tls::rustls_tests::{server_config, CA_CERT_PEM, LEAF_CERT_PEM};
+    use crate::tls::test_server::{accept_trusted, leaf_der, CA_CERT_PEM};
 
     /// A [`Runtime`] over blocking std sockets: every operation finishes
     /// synchronously, so its futures are ready on the first poll.
@@ -926,17 +925,14 @@ mod tls_tests {
             for conn in listener.incoming() {
                 let Ok(mut sock) = conn else { continue };
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
-                let mut server = rustls::ServerConnection::new(server_config()).unwrap();
-                {
-                    let mut tls = rustls::Stream::new(&mut server, &mut sock);
-                    // A client that rejects the certificate aborts the
-                    // handshake, so no head ever arrives.
+                // A client that rejects the certificate aborts the
+                // handshake, so no head ever arrives.
+                if let Some(mut tls) = accept_trusted(&sock) {
                     if let Some(head) = read_head(&mut tls) {
                         log.lock().unwrap().push(head.clone());
                         serve(&mut tls, &head);
                     }
-                    tls.conn.send_close_notify();
-                    let _ = tls.flush();
+                    let _ = tls.close();
                 }
                 crate::test_support::graceful_close(&mut sock);
             }
@@ -1002,11 +998,7 @@ mod tls_tests {
 
     /// The server leaf's real `sha256//` pin.
     fn right_pin() -> String {
-        let leaf = rustls_pemfile::certs(&mut LEAF_CERT_PEM.as_bytes())
-            .next()
-            .unwrap()
-            .unwrap();
-        let spki = crate::tls::client_auth::leaf_spki_sha256(&leaf).unwrap();
+        let spki = crate::tls::client_auth::leaf_spki_sha256(&leaf_der()).unwrap();
         format!("sha256//{}", crate::websocket::base64_encode(&spki))
     }
 

@@ -227,21 +227,19 @@ pub(crate) fn core_plain() -> &'static Mutex<CorePool<TcpStream>> {
     POOL_CORE_PLAIN.get_or_init(|| Mutex::new(CorePool::new()))
 }
 
-/// The active backend's concrete sans-IO TLS engine type (exactly one backend
-/// compiles in). Parked alongside its socket for session reuse.
-#[cfg(feature = "rustls-tls")]
-pub(crate) type CoreTlsEngine = crate::proto::tls::RustlsEngine;
-#[cfg(all(feature = "purecrypto-tls", not(feature = "rustls-tls")))]
+/// The concrete sans-IO TLS engine type. Parked alongside its socket for
+/// session reuse.
+#[cfg(feature = "purecrypto-tls")]
 pub(crate) type CoreTlsEngine = crate::proto::tls::PurecryptoEngine;
 
 /// A warm TLS session parked in the core pool: the socket plus its live engine.
-#[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 pub(crate) type CoreTlsConn = (TcpStream, CoreTlsEngine);
 
-#[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 static POOL_CORE_TLS: OnceLock<Mutex<CorePool<CoreTlsConn>>> = OnceLock::new();
 
-#[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
+#[cfg(feature = "purecrypto-tls")]
 pub(crate) fn core_tls() -> &'static Mutex<CorePool<CoreTlsConn>> {
     POOL_CORE_TLS.get_or_init(|| Mutex::new(CorePool::new()))
 }
