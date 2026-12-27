@@ -13,7 +13,10 @@
 //! "connection cache" and is the single biggest steady-state win.
 //!
 //! The pool is `CorePool`, driven by the sans-IO request path (`proto::http1`
-//! over `io::blocking`). Design points:
+//! over `io::blocking`). Buffered (`Request::send`) and streamed
+//! (`send_reader`, `send_streaming`, `send_download`) HTTP/1.1 requests share
+//! it: a streamed response gives its connection back when its body has been
+//! read to the end of its framing. Design points:
 //!
 //! * Keyed on `(scheme, host, port)` plus a dial-target/partition discriminator
 //!   (`Key`) — exact-match, no virtual-host trickery.
