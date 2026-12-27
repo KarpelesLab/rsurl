@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.24](https://github.com/KarpelesLab/rsurl/compare/v0.1.23...v0.1.24) - 2026-12-27
+
+### Added
+
+- *(http2)* coalesce concurrent dials to the same origin
+- *(http2)* share pooled connections between concurrent streams
+- *(http)* reuse pooled connections for streamed HTTP/1.1 responses
+
+### Fixed
+
+- *(pool)* evict idle HTTP/1.1 connections by age, keep the fresh one at the cap
+- *(tls)* rustls concurrent reads no longer overflow the plaintext buffer
+- *(tls)* cap rustls below 0.23.48, which deprecates the ring provider
+- *(tls)* check pins and the verify callback before sending the request
+- *(http)* keep streaming BodyReader Send
+
+### Other
+
+- *(http2)* shared connection over real TLS, stream-slot wait bounds
+- *(http2)* concurrent streams on a shared pooled connection
+- *(http)* streamed https reuse on the active TLS backend
+
 ## [0.1.23](https://github.com/KarpelesLab/rsurl/compare/v0.1.22...v0.1.23) - 2026-12-09
 
 ### Other
