@@ -3394,11 +3394,8 @@ impl SharedPool {
             }
             bucket.push(Arc::clone(conn));
         }
-        *conn
-            .conn
-            .pool_ref
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((Arc::downgrade(self), key.clone()));
+        *conn.conn.pool_ref.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Arc::downgrade(self), key.clone()));
         // It may have died between the dial and now, before it knew which
         // pool to leave.
         if !conn.conn.usable() {
@@ -3573,7 +3570,6 @@ pub fn send(req: Request, trace: &mut dyn Write) -> Result<Response> {
     let _ = writeln!(trace, "* Connection closed");
     Ok(resp)
 }
-
 
 /// Drive one request/response exchange on an already-established conn.
 /// Factored out so both pool-hit and pool-miss paths share the same body.
@@ -3790,7 +3786,6 @@ fn apply_dial_timing(resp: &mut Response, dial: &crate::http::Timing) {
     resp.timing.appconnect = dial.appconnect;
     resp.timing.pretransfer = dial.pretransfer;
 }
-
 
 /// Build the HPACK-encoded header block for the request: pseudo-headers in the
 /// required order (RFC 9113 §8.3.1), then lowercased user headers (skipping
@@ -4382,13 +4377,7 @@ impl SharedState {
         };
         if s.state != StreamState::Closed && self.dead.is_none() {
             // Writing to `OutBuf` cannot fail.
-            let _ = write_frame_parts(
-                &mut self.conn.tls,
-                F_RST_STREAM,
-                0,
-                id,
-                &code.to_be_bytes(),
-            );
+            let _ = write_frame_parts(&mut self.conn.tls, F_RST_STREAM, 0, id, &code.to_be_bytes());
         }
         true
     }
@@ -4422,7 +4411,9 @@ impl SharedState {
         match self.conn.streams.get(&id) {
             Some(s) => (
                 s.streamed_len + s.body.len() as u64,
-                s.interim_count + u32::from(s.final_status.is_some()) + u32::from(s.end_stream_recv),
+                s.interim_count
+                    + u32::from(s.final_status.is_some())
+                    + u32::from(s.end_stream_recv),
                 s.send_budget(&self.conn.conn_send_window),
             ),
             None => (0, 0, 0),
@@ -4543,8 +4534,7 @@ impl SharedConn {
     fn cancel_stream(&self, id: u32) {
         let mut st = self.lock();
         if st.reset_stream(id, ERR_CANCEL) {
-            st.failures
-                .insert(id, StreamFail::local(Error::Cancelled));
+            st.failures.insert(id, StreamFail::local(Error::Cancelled));
         }
         self.cv.notify_all();
         self.flush(st);
@@ -4697,11 +4687,10 @@ impl ConnHandle {
             if now >= until {
                 return;
             }
-            st = c
-                .cv
-                .wait_timeout(st, until - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            st =
+                c.cv.wait_timeout(st, until - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
         }
     }
 
@@ -4864,13 +4853,7 @@ impl StreamHandle {
             let n = next_data_chunk_size(limit, budget, body.len() - off);
             let last = off + n == body.len();
             let flags = if last { FLAG_END_STREAM } else { 0 };
-            let _ = write_frame_parts(
-                &mut st_ref.conn.tls,
-                F_DATA,
-                flags,
-                id,
-                &body[off..off + n],
-            );
+            let _ = write_frame_parts(&mut st_ref.conn.tls, F_DATA, flags, id, &body[off..off + n]);
             st_ref.conn.conn_send_window.consume(n);
             s.send_window.consume(n);
             s.state = s.state.send_data(last).map_err(StreamFail::local)?;
@@ -4917,7 +4900,8 @@ impl StreamHandle {
                 if let Some(chunk) = s.queue.pop_front() {
                     if !s.end_stream_recv {
                         if let Some(inc) = s.recv_window.credit(chunk.len()) {
-                            let _ = write_frame(&mut st_ref.conn.tls, &window_update_frame(id, inc));
+                            let _ =
+                                write_frame(&mut st_ref.conn.tls, &window_update_frame(id, inc));
                             c.flush(st);
                         }
                     }
@@ -4981,8 +4965,8 @@ impl StreamHandle {
             let _ = writeln!(trace, "* uploading {} body bytes", req.body.len());
         }
         let stream = self.wait_complete(&mut w)?;
-        let mut resp = build_response_from_stream(stream, req.decompress, trace)
-            .map_err(StreamFail::local)?;
+        let mut resp =
+            build_response_from_stream(stream, req.decompress, trace).map_err(StreamFail::local)?;
         resp.tls = self.conn.tls_info();
         Ok(resp)
     }
@@ -5098,7 +5082,11 @@ fn dial_shared(req: &Request, trace: &mut dyn Write) -> Result<Arc<ConnHandle>> 
         return conn;
     }
     let d = dial_h2_tls(req, trace)?;
-    let no_clone = || Error::Io(io::Error::other("http2: cannot duplicate the socket handle"));
+    let no_clone = || {
+        Error::Io(io::Error::other(
+            "http2: cannot duplicate the socket handle",
+        ))
+    };
     let read_sock = d.spare.ok_or_else(no_clone)?;
     let shut_sock = read_sock.try_clone().map_err(|_| no_clone())?;
     // The reader thread waits on an idle connection for as long as it is
@@ -5470,10 +5458,7 @@ fn shared_send_multiplexed(
     let Via { pool, dial } = via;
     let first = &reqs[0];
     let key = PoolKey::from_request(first);
-    let pooled = pool
-        .snapshot(&key)
-        .into_iter()
-        .find(|c| c.conn.usable());
+    let pooled = pool.snapshot(&key).into_iter().find(|c| c.conn.usable());
     let (conn, pooled) = match pooled {
         Some(c) => {
             let _ = writeln!(
@@ -5666,7 +5651,6 @@ fn run_shared_multiplexed(
     c.flush(st);
     collect_results(results)
 }
-
 
 /// Test-only: lets the public entry points reach an in-process cleartext
 /// HTTP/2 server. The TLS test server does not speak ALPN, and its CA is not
@@ -8664,6 +8648,1259 @@ mod tests {
                 conn.process_frame(f, None).is_err(),
                 "{desc} must be rejected"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Shared connections: concurrent streams on one pooled connection.
+    //
+    // These run the public entry points (`Request::send`, `send_reader`,
+    // `send_streaming`, `send_download`, `send_multiplexed`) against an
+    // in-process HTTP/2 server speaking cleartext over loopback TCP (see
+    // `test_h2c`), through the process-wide pool. Each test has a server of
+    // its own, so a pool key (the port) of its own, and counts the connections
+    // the server accepted.
+    //
+    // Nothing here can hang: every client wait is bounded by the request's
+    // read timeout (`T`), and every cross-thread hand-off by a channel
+    // timeout or a polling deadline.
+    // -----------------------------------------------------------------
+    mod shared {
+        use super::*;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        /// The read timeout every test request carries, and the bound on
+        /// every other wait.
+        const T: Duration = Duration::from_secs(20);
+
+        /// A request as the test server received it.
+        struct Seen {
+            id: u32,
+            method: String,
+            path: String,
+            body: Vec<u8>,
+            /// Which accepted connection it came in on (0-based).
+            conn_no: usize,
+        }
+
+        #[derive(Default)]
+        struct SrvState {
+            /// How much DATA we may still send on the connection / a stream.
+            conn_window: i64,
+            stream_windows: HashMap<u32, i64>,
+            initial_window: i64,
+            /// Streams the client reset, with the error code.
+            resets: Vec<(u32, u32)>,
+            ping_acks: usize,
+            closed: bool,
+        }
+
+        /// The server side of one accepted connection.
+        struct SrvConn {
+            sock: TcpStream,
+            /// Complete requests received.
+            seen: AtomicUsize,
+            /// Guards every write (frames must not interleave) and the state.
+            st: Mutex<SrvState>,
+            cv: Condvar,
+        }
+
+        impl SrvConn {
+            fn lock(&self) -> std::sync::MutexGuard<'_, SrvState> {
+                self.st.lock().unwrap_or_else(|e| e.into_inner())
+            }
+
+            /// Write one frame; false if the connection is gone.
+            fn frame(&self, f: &Frame) -> bool {
+                let _st = self.lock();
+                write_frame(&mut &self.sock, f).is_ok()
+            }
+
+            fn headers(&self, id: u32, status: u16, extra: &[(&str, &str)], end: bool) -> bool {
+                let status = status.to_string();
+                let mut fields = vec![(":status", status.as_str())];
+                fields.extend_from_slice(extra);
+                self.frame(&fields_frame(id, &fields, end))
+            }
+
+            /// Send `data` on `id`, honouring the client's flow-control
+            /// windows (so this blocks while the client does not read).
+            /// False if the stream was reset or the connection closed.
+            fn data(&self, id: u32, mut data: &[u8], end: bool) -> bool {
+                loop {
+                    let mut st = self.lock();
+                    let room = loop {
+                        if st.closed || st.resets.iter().any(|(r, _)| *r == id) {
+                            return false;
+                        }
+                        let initial = st.initial_window;
+                        let stream = *st.stream_windows.entry(id).or_insert(initial);
+                        let room = st.conn_window.min(stream);
+                        if room > 0 || data.is_empty() {
+                            break room.max(0) as usize;
+                        }
+                        st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    };
+                    let n = data.len().min(room).min(16_384);
+                    let last = n == data.len();
+                    let f = synth_data(id, &data[..n], last && end);
+                    if write_frame(&mut &self.sock, &f).is_err() {
+                        return false;
+                    }
+                    st.conn_window -= n as i64;
+                    *st.stream_windows.entry(id).or_insert(0) -= n as i64;
+                    data = &data[n..];
+                    if last {
+                        return true;
+                    }
+                }
+            }
+
+            /// A complete response.
+            fn reply(&self, id: u32, status: u16, body: &[u8]) -> bool {
+                self.headers(id, status, &[], false) && self.data(id, body, true)
+            }
+
+            /// How much the client still lets us send on stream `id`.
+            fn stream_window(&self, id: u32) -> i64 {
+                let st = self.lock();
+                st.stream_windows
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(st.initial_window)
+            }
+
+            fn resets(&self) -> Vec<(u32, u32)> {
+                self.lock().resets.clone()
+            }
+
+            /// Drop the connection without a word.
+            fn close(&self) {
+                self.lock().closed = true;
+                let _ = self.sock.shutdown(std::net::Shutdown::Both);
+                self.cv.notify_all();
+            }
+        }
+
+        type Handler = dyn Fn(&Arc<SrvConn>, Seen) + Send + Sync;
+
+        struct Server {
+            origin: Origin,
+            accepted: Arc<AtomicUsize>,
+            conns: Arc<Mutex<Vec<Arc<SrvConn>>>>,
+            /// Held for the test's duration: the tests count connections,
+            /// which depends on the process-wide pool caps that other tests
+            /// reconfigure.
+            _caps: std::sync::MutexGuard<'static, ()>,
+        }
+
+        impl Drop for Server {
+            /// Close every connection, so the client side's pooled
+            /// connections (and their reader threads) go away with the test.
+            fn drop(&mut self) {
+                for c in self.conns.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    c.close();
+                }
+            }
+        }
+
+        /// The server's address, as the client threads of a test need it.
+        #[derive(Clone, Copy)]
+        struct Origin {
+            port: u16,
+        }
+
+        impl Origin {
+            fn url(&self, path: &str) -> String {
+                format!("https://127.0.0.1:{}{path}", self.port)
+            }
+
+            fn get(&self, path: &str) -> Request {
+                Request::get(&self.url(path)).unwrap().read_timeout(Some(T))
+            }
+
+            fn post(&self, path: &str, body: &[u8]) -> Request {
+                Request::new("POST", &self.url(path))
+                    .unwrap()
+                    .body(body.to_vec())
+                    .read_timeout(Some(T))
+            }
+        }
+
+        impl std::ops::Deref for Server {
+            type Target = Origin;
+            fn deref(&self) -> &Origin {
+                &self.origin
+            }
+        }
+
+        impl Server {
+            fn accepted(&self) -> usize {
+                self.accepted.load(Ordering::SeqCst)
+            }
+
+            fn conn(&self, n: usize) -> Arc<SrvConn> {
+                Arc::clone(&self.conns.lock().unwrap()[n])
+            }
+        }
+
+        /// Start a server. `settings` are extra SETTINGS entries it announces
+        /// (e.g. MAX_CONCURRENT_STREAMS). `handler` is called on the
+        /// connection's read thread for every complete request, and must not
+        /// block there: anything slow goes to a thread of its own.
+        fn serve(
+            settings: &[(u16, u32)],
+            handler: impl Fn(&Arc<SrvConn>, Seen) + Send + Sync + 'static,
+        ) -> Server {
+            let caps = crate::pool::CAP_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::pool::configure(4, 32);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            test_h2c::register(port);
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let conns: Arc<Mutex<Vec<Arc<SrvConn>>>> = Arc::default();
+            let handler: Arc<Handler> = Arc::new(handler);
+            let settings = settings.to_vec();
+            {
+                let accepted = Arc::clone(&accepted);
+                let conns = Arc::clone(&conns);
+                std::thread::spawn(move || {
+                    for sock in listener.incoming() {
+                        let Ok(sock) = sock else { break };
+                        // macOS/BSD/Windows hand an accepted socket the
+                        // listener's blocking mode; make it explicit.
+                        let _ = sock.set_nonblocking(false);
+                        let _ = sock.set_nodelay(true);
+                        let conn = Arc::new(SrvConn {
+                            sock,
+                            seen: AtomicUsize::new(0),
+                            st: Mutex::new(SrvState {
+                                conn_window: 65_535,
+                                initial_window: 65_535,
+                                ..SrvState::default()
+                            }),
+                            cv: Condvar::new(),
+                        });
+                        let conn_no = {
+                            let mut all = conns.lock().unwrap();
+                            all.push(Arc::clone(&conn));
+                            accepted.fetch_add(1, Ordering::SeqCst);
+                            all.len() - 1
+                        };
+                        let handler = Arc::clone(&handler);
+                        let settings = settings.clone();
+                        std::thread::spawn(move || {
+                            serve_conn(&conn, conn_no, &settings, &*handler);
+                            conn.close();
+                        });
+                    }
+                });
+            }
+            Server {
+                origin: Origin { port },
+                accepted,
+                conns,
+                _caps: caps,
+            }
+        }
+
+        /// One connection's read loop: bookkeeping for the control frames,
+        /// `handler` for each complete request.
+        fn serve_conn(
+            conn: &Arc<SrvConn>,
+            conn_no: usize,
+            settings: &[(u16, u32)],
+            handler: &Handler,
+        ) {
+            let mut rd = io::BufReader::new(&conn.sock);
+            let mut preface = [0u8; 24];
+            if rd.read_exact(&mut preface).is_err() || preface != *PREFACE {
+                return;
+            }
+            let mut payload = Vec::new();
+            for (id, val) in settings {
+                payload.extend_from_slice(&id.to_be_bytes());
+                payload.extend_from_slice(&val.to_be_bytes());
+            }
+            conn.frame(&Frame {
+                typ: F_SETTINGS,
+                flags: 0,
+                stream_id: 0,
+                payload,
+            });
+            let mut decoder = Decoder::new();
+            // Requests whose HEADERS are in but whose body is not complete.
+            let mut open: HashMap<u32, Seen> = HashMap::new();
+            while let Ok(f) = read_frame(&mut rd) {
+                match f.typ {
+                    F_SETTINGS if f.flags & FLAG_ACK == 0 => {
+                        {
+                            let mut st = conn.lock();
+                            for e in f.payload.chunks_exact(6) {
+                                let id = u16::from_be_bytes([e[0], e[1]]);
+                                let val = u32::from_be_bytes([e[2], e[3], e[4], e[5]]);
+                                if id == S_INITIAL_WINDOW_SIZE {
+                                    let delta = val as i64 - st.initial_window;
+                                    st.initial_window = val as i64;
+                                    for w in st.stream_windows.values_mut() {
+                                        *w += delta;
+                                    }
+                                }
+                            }
+                        }
+                        conn.cv.notify_all();
+                        conn.frame(&Frame {
+                            typ: F_SETTINGS,
+                            flags: FLAG_ACK,
+                            stream_id: 0,
+                            payload: Vec::new(),
+                        });
+                    }
+                    F_WINDOW_UPDATE => {
+                        let inc = parse_window_update(&f.payload).unwrap() as i64;
+                        {
+                            let mut st = conn.lock();
+                            if f.stream_id == 0 {
+                                st.conn_window += inc;
+                            } else {
+                                let initial = st.initial_window;
+                                *st.stream_windows.entry(f.stream_id).or_insert(initial) += inc;
+                            }
+                        }
+                        conn.cv.notify_all();
+                    }
+                    F_PING if f.flags & FLAG_ACK == 0 => {
+                        conn.frame(&Frame {
+                            typ: F_PING,
+                            flags: FLAG_ACK,
+                            stream_id: 0,
+                            payload: f.payload,
+                        });
+                    }
+                    F_PING => conn.lock().ping_acks += 1,
+                    F_RST_STREAM => {
+                        let code = u32::from_be_bytes([
+                            f.payload[0],
+                            f.payload[1],
+                            f.payload[2],
+                            f.payload[3],
+                        ]);
+                        conn.lock().resets.push((f.stream_id, code));
+                        conn.cv.notify_all();
+                        open.remove(&f.stream_id);
+                    }
+                    F_HEADERS => {
+                        assert!(
+                            f.flags & FLAG_END_HEADERS != 0,
+                            "test server: fragmented request head"
+                        );
+                        let fields = decoder.decode_block(&f.payload).unwrap();
+                        let field = |name: &str| {
+                            fields
+                                .iter()
+                                .find(|(k, _)| k == name)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default()
+                        };
+                        let seen = Seen {
+                            id: f.stream_id,
+                            method: field(":method"),
+                            path: field(":path"),
+                            body: Vec::new(),
+                            conn_no,
+                        };
+                        if f.flags & FLAG_END_STREAM != 0 {
+                            conn.seen.fetch_add(1, Ordering::SeqCst);
+                            handler(conn, seen);
+                        } else {
+                            open.insert(f.stream_id, seen);
+                        }
+                    }
+                    F_DATA => {
+                        // Take request bodies as fast as they come: hand the
+                        // window straight back.
+                        if !f.payload.is_empty() {
+                            let n = f.payload.len() as u32;
+                            conn.frame(&window_update_frame(0, n));
+                            if f.flags & FLAG_END_STREAM == 0 {
+                                conn.frame(&window_update_frame(f.stream_id, n));
+                            }
+                        }
+                        if let Some(seen) = open.get_mut(&f.stream_id) {
+                            seen.body.extend_from_slice(&f.payload);
+                        }
+                        if f.flags & FLAG_END_STREAM != 0 {
+                            if let Some(seen) = open.remove(&f.stream_id) {
+                                conn.seen.fetch_add(1, Ordering::SeqCst);
+                                handler(conn, seen);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// Run `f` on a thread of its own (a handler must not block).
+        fn bg(conn: &Arc<SrvConn>, f: impl FnOnce(&SrvConn) + Send + 'static) {
+            let conn = Arc::clone(conn);
+            std::thread::spawn(move || f(&conn));
+        }
+
+        /// Poll `cond` until it holds, failing the test after `T`.
+        fn eventually(what: &str, cond: impl Fn() -> bool) {
+            let until = Instant::now() + T;
+            while !cond() {
+                assert!(Instant::now() < until, "timed out waiting for: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// A body the reader can check: `len` bytes of a position-dependent
+        /// pattern seeded by `seed`.
+        fn pattern(seed: u8, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|i| seed.wrapping_add((i % 251) as u8))
+                .collect()
+        }
+
+        /// The standard handler:
+        /// - `GET /events/<n>/<ms>`: a head, then `n` lines `event <i>\n`,
+        ///   `ms` milliseconds apart, then the end of the stream;
+        /// - `GET /body/<seed>/<len>`: `pattern(seed, len)`;
+        /// - `/silent`, any method: no answer at all;
+        /// - `POST <any>`: `<METHOD> <path> <body length>:` followed by the
+        ///   request body.
+        fn standard(conn: &Arc<SrvConn>, req: Seen) {
+            let parts: Vec<&str> = req.path.split('/').collect();
+            match (req.method.as_str(), parts.get(1).copied()) {
+                ("GET", Some("events")) => {
+                    let n: usize = parts[2].parse().unwrap();
+                    let gap = Duration::from_millis(parts[3].parse().unwrap());
+                    bg(conn, move |c| {
+                        if !c.headers(req.id, 200, &[("content-type", "text/event-stream")], false)
+                        {
+                            return;
+                        }
+                        for i in 0..n {
+                            std::thread::sleep(gap);
+                            if !c.data(req.id, format!("event {i}\n").as_bytes(), false) {
+                                return;
+                            }
+                        }
+                        c.data(req.id, b"", true);
+                    });
+                }
+                ("GET", Some("body")) => {
+                    let seed: u8 = parts[2].parse().unwrap();
+                    let len: usize = parts[3].parse().unwrap();
+                    bg(conn, move |c| {
+                        c.reply(req.id, 200, &pattern(seed, len));
+                    });
+                }
+                (_, Some("silent")) => {}
+                _ => {
+                    let mut out =
+                        format!("{} {} {}:", req.method, req.path, req.body.len()).into_bytes();
+                    out.extend_from_slice(&req.body);
+                    bg(conn, move |c| {
+                        c.reply(req.id, 200, &out);
+                    });
+                }
+            }
+        }
+
+        fn read_all(mut r: impl Read) -> io::Result<Vec<u8>> {
+            let mut out = Vec::new();
+            r.read_to_end(&mut out)?;
+            Ok(out)
+        }
+
+        fn events(n: usize) -> String {
+            (0..n).map(|i| format!("event {i}\n")).collect()
+        }
+
+        #[test]
+        fn h2_body_reader_is_send() {
+            fn assert_send<T: Send>() {}
+            assert_send::<H2BodyReader>();
+            assert_send::<crate::BodyReader>();
+        }
+
+        /// (a) A long-lived event stream read through `send_reader` stays
+        /// open while other threads complete POSTs — buffered and streamed —
+        /// on the same connection.
+        #[test]
+        fn event_stream_and_posts_share_one_connection() {
+            let srv = serve(&[], standard);
+            let mut stream = srv.get("/events/1000000/2").send_reader().unwrap();
+            assert_eq!(stream.status(), 200);
+            assert_eq!(stream.head().version, "HTTP/2");
+            assert_eq!(stream.header("content-type"), Some("text/event-stream"));
+            // The first event is in: the stream is live.
+            let mut first = [0u8; 8];
+            stream.read_exact(&mut first).unwrap();
+            assert_eq!(&first, b"event 0\n");
+
+            let (tx, rx) = mpsc::channel();
+            for t in 0..6usize {
+                let srv = srv.origin;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    for i in 0..5usize {
+                        let path = format!("/rpc/{t}/{i}");
+                        let body = pattern((t * 16 + i) as u8, 100 + 3000 * i);
+                        let mut want = format!("POST {path} {}:", body.len()).into_bytes();
+                        want.extend_from_slice(&body);
+                        let got = if i % 2 == 0 {
+                            let resp = srv.post(&path, &body).send().unwrap();
+                            assert_eq!(resp.status, 200);
+                            assert_eq!(resp.version, "HTTP/2");
+                            resp.body
+                        } else {
+                            let r = srv.post(&path, &body).send_reader().unwrap();
+                            assert_eq!(r.status(), 200);
+                            read_all(r).unwrap()
+                        };
+                        assert_eq!(got, want, "{path}");
+                    }
+                    tx.send(()).unwrap();
+                });
+            }
+            drop(tx);
+            for _ in 0..6 {
+                rx.recv_timeout(T).expect("a POST thread did not finish");
+            }
+            // 30 POSTs are done and the event stream is still running: the
+            // events keep coming, in order.
+            let mut lines = io::BufReader::new(&mut stream);
+            let mut next = 1;
+            let after_posts = Instant::now();
+            while after_posts.elapsed() < Duration::from_millis(100) {
+                let mut line = String::new();
+                io::BufRead::read_line(&mut lines, &mut line).unwrap();
+                assert_eq!(line, format!("event {next}\n"));
+                next += 1;
+            }
+            assert_eq!(srv.accepted(), 1, "everything on one connection");
+        }
+
+        /// (b) Back-to-back streamed requests of every kind reuse one
+        /// connection.
+        #[test]
+        fn streamed_requests_reuse_one_connection() {
+            let srv = serve(&[], standard);
+            for round in 0..3u8 {
+                // send_streaming: head, then chunks.
+                let mut head_status = 0;
+                let mut got = Vec::new();
+                let resp = srv
+                    .get(&format!("/body/{round}/70000"))
+                    .send_streaming(
+                        |h| head_status = h.status,
+                        |c| {
+                            got.extend_from_slice(c);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!((resp.status, head_status), (200, 200));
+                assert!(resp.body.is_empty());
+                assert_eq!(got, pattern(round, 70_000));
+
+                // send_download: to a sink.
+                let mut sink = Vec::new();
+                let mut trace = Vec::new();
+                let resp = srv
+                    .get(&format!("/body/{round}/5000"))
+                    .send_download(&mut sink, None, &mut trace)
+                    .unwrap();
+                assert_eq!(resp.status, 200);
+                assert_eq!(sink, pattern(round, 5000));
+                let trace = String::from_utf8(trace).unwrap();
+                if round > 0 {
+                    assert!(
+                        trace.contains("* Reusing existing connection from pool"),
+                        "{trace}"
+                    );
+                }
+                assert!(
+                    trace.contains("* Connection kept alive (pooled)"),
+                    "{trace}"
+                );
+
+                // send_reader: pulled.
+                let r = srv.post("/echo", b"hello").send_reader().unwrap();
+                assert_eq!(read_all(r).unwrap(), b"POST /echo 5:hello");
+
+                // And the buffered send.
+                let resp = srv.get(&format!("/body/{round}/10")).send().unwrap();
+                assert_eq!(resp.body, pattern(round, 10));
+            }
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// (c) Dropping a half-read body resets its stream — and only that:
+        /// the next request reuses the connection.
+        #[test]
+        fn dropped_half_read_body_resets_only_its_stream() {
+            let srv = serve(&[], standard);
+            let mut r = srv.get("/events/100000/1").send_reader().unwrap();
+            let mut some = [0u8; 16];
+            r.read_exact(&mut some).unwrap();
+            drop(r);
+            let conn = srv.conn(0);
+            eventually("RST_STREAM(CANCEL) for the dropped body", || {
+                conn.resets() == [(1, ERR_CANCEL)]
+            });
+            let resp = srv.post("/after", b"x").send().unwrap();
+            assert_eq!(resp.body, b"POST /after 1:x");
+            // A body read to its end is not reset.
+            let r = srv.get("/body/7/1000").send_reader().unwrap();
+            assert_eq!(read_all(r).unwrap(), pattern(7, 1000));
+            let resp = srv.get("/body/1/1").send().unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(conn.resets(), [(1, ERR_CANCEL)]);
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// (d) Flow control: a body nobody reads fills its own stream window
+        /// and stalls there, while another stream on the connection — whose
+        /// data has to pass the same connection-level window — runs to
+        /// completion. Reading the stalled body then resumes it.
+        #[test]
+        fn unread_stream_does_not_stall_another() {
+            let srv = serve(&[], standard);
+            // The first request dials the connection, so its window is the
+            // connection's: 65,535 per stream and for the connection.
+            let a = srv
+                .get("/body/3/1000000")
+                .recv_window(65_535)
+                .send_reader()
+                .unwrap();
+            let conn = srv.conn(0);
+            // The server has sent all it may on stream 1 and is stuck.
+            eventually("stream 1 to exhaust its window", || {
+                conn.stream_window(1) == 0
+            });
+            // 600 kB on stream 3: nine times the connection window, so it
+            // only gets through if the connection window is reopened as data
+            // arrives, although stream 1's 65,535 bytes sit unread.
+            let resp = srv.get("/body/9/600000").send().unwrap();
+            assert_eq!(resp.body, pattern(9, 600_000));
+            let mut sink = Vec::new();
+            srv.get("/body/5/300000")
+                .send_download(&mut sink, None, &mut io::sink())
+                .unwrap();
+            assert_eq!(sink, pattern(5, 300_000));
+            // Stream 1 did not move meanwhile: its window is still shut.
+            assert_eq!(conn.stream_window(1), 0);
+            // Now read it: the window reopens as we consume.
+            assert_eq!(read_all(a).unwrap(), pattern(3, 1_000_000));
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// A slow sink holds back its own stream only.
+        #[test]
+        fn slow_sink_does_not_stall_another_stream() {
+            struct Slow(Vec<u8>);
+            impl Write for Slow {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    std::thread::sleep(Duration::from_millis(4));
+                    self.0.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    Ok(())
+                }
+            }
+            let srv = serve(&[], standard);
+            let (tx, rx) = mpsc::channel();
+            {
+                let srv = srv.origin;
+                std::thread::spawn(move || {
+                    let mut sink = Slow(Vec::new());
+                    let r = srv
+                        .get("/body/1/4000000")
+                        .recv_window(65_535)
+                        .send_download(&mut sink, None, &mut io::sink());
+                    tx.send((r.map(|r| r.status), sink.0)).unwrap();
+                });
+            }
+            eventually("the slow download to start", || srv.accepted() == 1);
+            for i in 0..10u8 {
+                let resp = srv.get(&format!("/body/{i}/50000")).send().unwrap();
+                assert_eq!(resp.body, pattern(i, 50_000));
+            }
+            // 4 MB through a sink that sleeps 4 ms per (at most 16 kB) chunk
+            // takes a second at the very least; the ten fast requests were
+            // not paced by it.
+            assert!(
+                rx.try_recv().is_err(),
+                "the slow download finished before ten small requests did"
+            );
+            let (status, body) = rx.recv_timeout(T).unwrap();
+            assert_eq!(status.unwrap(), 200);
+            assert_eq!(body, pattern(1, 4_000_000));
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// Request bodies larger than the send windows interleave: each
+        /// waits for its own window, none for the other to finish.
+        #[test]
+        fn concurrent_uploads_interleave() {
+            let srv = serve(&[], standard);
+            // Dial first, so the uploads share the connection.
+            srv.get("/body/0/1").send().unwrap();
+            let (tx, rx) = mpsc::channel();
+            for t in 0..4u8 {
+                let srv = srv.origin;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let body = pattern(t, 400_000 + t as usize);
+                    let path = format!("/up/{t}");
+                    let resp = if t % 2 == 0 {
+                        srv.post(&path, &body).send().map(|r| r.body)
+                    } else {
+                        srv.post(&path, &body)
+                            .send_reader()
+                            .and_then(|r| Ok(read_all(r)?))
+                    };
+                    let mut want = format!("POST {path} {}:", body.len()).into_bytes();
+                    want.extend_from_slice(&body);
+                    tx.send(resp.map(|got| got == want)).unwrap();
+                });
+            }
+            drop(tx);
+            for _ in 0..4 {
+                assert!(rx.recv_timeout(T).unwrap().unwrap(), "echo mismatch");
+            }
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// (e) GOAWAY mid-flight: the stream above the last-stream-id is
+        /// re-sent on a fresh connection (the server promised not to have
+        /// processed it — so even a POST), the one below finishes, and the
+        /// connection is out of the pool.
+        #[test]
+        fn goaway_fails_higher_stream_retryably_and_lets_lower_finish() {
+            let srv = serve(&[], |conn, req| {
+                if req.conn_no == 0 && req.id > 1 {
+                    // Refuse everything after stream 1 on the first
+                    // connection — once.
+                    conn.frame(&goaway_frame(1));
+                    return;
+                }
+                standard(conn, req);
+            });
+            let mut a = srv.get("/events/30/20").send_reader().unwrap();
+            let mut first = [0u8; 8];
+            a.read_exact(&mut first).unwrap();
+
+            let mut trace = Vec::new();
+            let resp = srv
+                .post("/rpc", b"payload")
+                .send_traced(&mut trace)
+                .unwrap();
+            assert_eq!(resp.body, b"POST /rpc 7:payload");
+            let trace = String::from_utf8(trace).unwrap();
+            assert!(trace.contains("retrying on a fresh connection"), "{trace}");
+            assert_eq!(srv.accepted(), 2, "the POST went to a new connection");
+
+            // Stream 1 carries on to its end on the old connection.
+            let rest = read_all(a).unwrap();
+            assert_eq!(
+                String::from_utf8([&first[..], &rest[..]].concat()).unwrap(),
+                events(30)
+            );
+            // New requests use the new connection, not a third.
+            let resp = srv.get("/body/2/20").send().unwrap();
+            assert_eq!(resp.body, pattern(2, 20));
+            assert_eq!(srv.accepted(), 2);
+        }
+
+        /// (f) A dying connection wakes everything waiting on it — streamed
+        /// bodies and a buffered request alike — with an error, promptly.
+        #[test]
+        fn connection_death_wakes_every_waiter() {
+            let srv = serve(&[], standard);
+            let (tx, rx) = mpsc::channel();
+            // Three bodies being read...
+            let mut readers = Vec::new();
+            for _ in 0..3 {
+                let mut r = srv.get("/events/100000/5").send_reader().unwrap();
+                let mut first = [0u8; 8];
+                r.read_exact(&mut first).unwrap();
+                readers.push(r);
+            }
+            for r in readers {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    tx.send(read_all(r).is_err()).unwrap();
+                });
+            }
+            // ... a buffered request waiting for an answer that never
+            // comes, and a streamed one waiting for its head.
+            for streamed in [false, true] {
+                let srv = srv.origin;
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    // POSTs: a GET that had seen nothing of a response
+                    // would be re-sent on a new connection.
+                    let req = srv.post("/silent", b"x");
+                    let failed = if streamed {
+                        req.send_reader().is_err()
+                    } else {
+                        req.send().is_err()
+                    };
+                    tx.send(failed).unwrap();
+                });
+            }
+            drop(tx);
+            assert_eq!(srv.accepted(), 1);
+            let conn = srv.conn(0);
+            // All five requests are on the connection; then it dies.
+            eventually("all five requests to arrive", || {
+                conn.seen.load(Ordering::SeqCst) == 5
+            });
+            let killed = Instant::now();
+            conn.close();
+            for _ in 0..5 {
+                assert!(
+                    rx.recv_timeout(T).expect("a waiter was not woken"),
+                    "a request on the dead connection succeeded"
+                );
+            }
+            assert!(
+                killed.elapsed() < Duration::from_secs(5),
+                "waiters were woken by their timeouts, not by the failure"
+            );
+            // The dead connection left the pool: the next request dials.
+            let resp = srv.get("/body/4/40").send().unwrap();
+            assert_eq!(resp.body, pattern(4, 40));
+            assert_eq!(srv.accepted(), 2);
+        }
+
+        /// A stream the server resets fails alone.
+        #[test]
+        fn server_reset_fails_only_that_stream() {
+            let srv = serve(&[], |conn, req| {
+                if req.path == "/doomed" {
+                    conn.headers(req.id, 200, &[], false);
+                    conn.data(req.id, b"partial", false);
+                    conn.frame(&rst_frame(req.id, 0x2));
+                    return;
+                }
+                standard(conn, req);
+            });
+            let mut live = srv.get("/events/20/10").send_reader().unwrap();
+            let mut first = [0u8; 8];
+            live.read_exact(&mut first).unwrap();
+
+            let err = srv.get("/doomed").send().unwrap_err();
+            assert!(err.to_string().contains("reset by server"), "{err}");
+            let r = srv.get("/doomed").send_reader().unwrap();
+            let err = read_all(r).unwrap_err();
+            assert!(err.to_string().contains("reset by server"), "{err}");
+
+            let rest = read_all(live).unwrap();
+            assert_eq!(rest.len() + 8, events(20).len());
+            assert_eq!(srv.get("/body/1/5").send().unwrap().body, pattern(1, 5));
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// A request's timeout fails that request, resets its stream, and
+        /// leaves the connection — and the other stream on it — alone.
+        #[test]
+        fn timeout_fails_only_that_stream() {
+            let srv = serve(&[], standard);
+            let mut live = srv.get("/events/40/20").send_reader().unwrap();
+            let mut first = [0u8; 8];
+            live.read_exact(&mut first).unwrap();
+
+            let started = Instant::now();
+            let err = srv
+                .get("/silent")
+                .read_timeout(Some(Duration::from_millis(150)))
+                .send()
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::TimedOut),
+                "{err:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+            // `max_time` bounds the whole exchange too.
+            let err = srv
+                .get("/silent")
+                .max_time(Duration::from_millis(150))
+                .send()
+                .unwrap_err();
+            assert!(err.to_string().contains("timed out"), "{err}");
+
+            let conn = srv.conn(0);
+            eventually("both abandoned streams to be reset", || {
+                conn.resets() == [(3, ERR_CANCEL), (5, ERR_CANCEL)]
+            });
+            let rest = read_all(live).unwrap();
+            assert_eq!(rest.len() + 8, events(40).len());
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// Cancelling a request resets its stream, wakes its reader, and
+        /// leaves the shared connection up.
+        #[test]
+        fn cancel_resets_only_that_stream() {
+            let srv = serve(&[], standard);
+            let mut live = srv.get("/events/30/20").send_reader().unwrap();
+            let mut first = [0u8; 8];
+            live.read_exact(&mut first).unwrap();
+
+            let token = crate::CancelToken::new();
+            let mut doomed = srv
+                .get("/events/100000/5")
+                .cancel_token(token.clone())
+                .send_reader()
+                .unwrap();
+            doomed.read_exact(&mut first).unwrap();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                tx.send(read_all(doomed).is_err()).unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            token.cancel();
+            assert!(rx.recv_timeout(T).unwrap(), "cancelled read succeeded");
+            let conn = srv.conn(0);
+            eventually("RST_STREAM for the cancelled stream", || {
+                conn.resets() == [(3, ERR_CANCEL)]
+            });
+            // A token cancelled beforehand stops a buffered request too.
+            let err = srv
+                .get("/silent")
+                .cancel_token(token.clone())
+                .send()
+                .unwrap_err();
+            assert!(matches!(err, Error::Cancelled), "{err:?}");
+
+            let rest = read_all(live).unwrap();
+            assert_eq!(rest.len() + 8, events(30).len());
+            assert_eq!(srv.get("/body/1/5").send().unwrap().body, pattern(1, 5));
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// PING is answered while the only stream is a body nobody is
+        /// reading: the reader thread does it, not a waiting request.
+        #[test]
+        fn ping_is_acked_while_streams_are_idle() {
+            let srv = serve(&[], standard);
+            let r = srv.get("/events/100000/50").send_reader().unwrap();
+            let conn = srv.conn(0);
+            for _ in 0..3 {
+                conn.frame(&Frame {
+                    typ: F_PING,
+                    flags: 0,
+                    stream_id: 0,
+                    payload: vec![7; 8],
+                });
+            }
+            eventually("three PING acks", || conn.lock().ping_acks == 3);
+            drop(r);
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// `SETTINGS_MAX_CONCURRENT_STREAMS`: at the limit a request opens a
+        /// second connection while the pool has room for one, and waits for
+        /// a stream to finish when it has not.
+        #[test]
+        fn max_concurrent_streams_opens_second_connection_or_waits() {
+            // Room for more connections: open a second one.
+            let srv = serve(&[(S_MAX_CONCURRENT_STREAMS, 1)], standard);
+            let mut a = srv.get("/events/20/15").send_reader().unwrap();
+            let mut first = [0u8; 8];
+            a.read_exact(&mut first).unwrap();
+            let resp = srv.get("/body/1/100").send().unwrap();
+            assert_eq!(resp.body, pattern(1, 100));
+            assert_eq!(srv.accepted(), 2, "second connection at the limit");
+            assert_eq!(read_all(a).unwrap().len() + 8, events(20).len());
+            // Both are pooled and idle now: no third connection.
+            let resp = srv.get("/body/2/100").send().unwrap();
+            assert_eq!(resp.body, pattern(2, 100));
+            assert_eq!(srv.accepted(), 2);
+
+            // No room: wait for the stream in the way to finish.
+            drop(srv);
+            let srv = serve(&[(S_MAX_CONCURRENT_STREAMS, 1)], standard);
+            crate::pool::configure(1, 32);
+            let mut a = srv.get("/events/20/15").send_reader().unwrap();
+            a.read_exact(&mut first).unwrap();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                tx.send(read_all(a).map(|rest| rest.len())).unwrap();
+            });
+            let started = Instant::now();
+            let resp = srv.get("/body/3/100").send().unwrap();
+            assert_eq!(resp.body, pattern(3, 100));
+            assert!(
+                started.elapsed() >= Duration::from_millis(150),
+                "did not wait for the event stream ({:?})",
+                started.elapsed()
+            );
+            assert_eq!(rx.recv_timeout(T).unwrap().unwrap() + 8, events(20).len());
+            assert_eq!(srv.accepted(), 1, "waited instead of dialing");
+            crate::pool::configure(4, 32);
+        }
+
+        /// `send_multiplexed` runs its batch on the shared connection:
+        /// responses are demultiplexed to their requests, the peer's stream
+        /// limit queues the excess, one reset stream fails one request, and
+        /// the trace labels each stream.
+        #[test]
+        fn multiplexed_batch_on_shared_connection() {
+            let srv = serve(&[(S_MAX_CONCURRENT_STREAMS, 2)], |conn, req| {
+                if req.path == "/doomed" {
+                    conn.frame(&rst_frame(req.id, 0x2));
+                    return;
+                }
+                standard(conn, req);
+            });
+            // Something else is on the connection while the batch runs.
+            srv.get("/body/0/1").send().unwrap();
+            let reqs = vec![
+                srv.get("/body/1/200000"),
+                srv.post("/up", &pattern(2, 300_000)),
+                srv.get("/doomed"),
+                srv.get("/events/5/10"),
+                srv.get("/body/3/10"),
+            ];
+            let mut trace = Vec::new();
+            let mut res = send_multiplexed(reqs, &mut trace);
+            assert_eq!(res.len(), 5);
+            let trace = String::from_utf8(trace).unwrap();
+            assert!(
+                trace.contains("* Reusing existing connection from pool (multiplexed)"),
+                "{trace}"
+            );
+            assert!(
+                trace.contains("> [stream 3] GET /body/1/200000 HTTP/2"),
+                "{trace}"
+            );
+            assert!(trace.contains("< [stream 3] HTTP/2 200"), "{trace}");
+            assert!(trace.contains("* [stream 5] request body sent"), "{trace}");
+
+            assert_eq!(res.remove(0).unwrap().body, pattern(1, 200_000));
+            let up = res.remove(0).unwrap().body;
+            assert!(up.starts_with(b"POST /up 300000:"));
+            assert_eq!(up.len(), 300_000 + 16);
+            let err = res.remove(0).unwrap_err();
+            assert!(err.to_string().contains("reset by server"), "{err}");
+            assert_eq!(res.remove(0).unwrap().body, events(5).as_bytes());
+            assert_eq!(res.remove(0).unwrap().body, pattern(3, 10));
+            // The connection is still good.
+            assert_eq!(srv.get("/body/4/4").send().unwrap().body, pattern(4, 4));
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// A batch hit by GOAWAY: streams above the last-stream-id and
+        /// requests not yet started fail, the lower stream completes.
+        #[test]
+        fn multiplexed_batch_goaway() {
+            let srv = serve(&[(S_MAX_CONCURRENT_STREAMS, 2)], |conn, req| {
+                if req.id == 3 {
+                    conn.frame(&goaway_frame(1));
+                    return;
+                }
+                standard(conn, req);
+            });
+            let reqs = vec![
+                srv.get("/events/10/20"),
+                srv.get("/body/1/10"),
+                srv.get("/body/2/10"),
+            ];
+            let res = send_multiplexed(reqs, &mut io::sink());
+            assert_eq!(res[0].as_ref().unwrap().body, events(10).as_bytes());
+            for r in &res[1..] {
+                let err = r.as_ref().unwrap_err();
+                assert!(err.to_string().contains("GOAWAY"), "{err}");
+            }
+            assert_eq!(srv.accepted(), 1);
+            // The connection left the pool: a new request dials.
+            assert_eq!(srv.get("/body/4/4").send().unwrap().body, pattern(4, 4));
+            assert_eq!(srv.accepted(), 2);
+        }
+
+        /// A connection the server closed while it sat idle in the pool is
+        /// noticed by its reader thread and never handed out again.
+        #[test]
+        fn idle_connection_closed_by_server_is_replaced() {
+            let srv = serve(&[], standard);
+            assert_eq!(srv.get("/body/1/5").send().unwrap().body, pattern(1, 5));
+            srv.conn(0).close();
+            let key = PoolKey::from_request(&srv.get("/"));
+            eventually("the dead connection to leave the pool", || {
+                global_pool().len(&key) == 0
+            });
+            assert_eq!(srv.get("/body/2/5").send().unwrap().body, pattern(2, 5));
+            assert_eq!(srv.accepted(), 2);
+        }
+
+        /// The response to a HEAD, and a response with no body, end at once.
+        #[test]
+        fn bodiless_responses_end_at_once() {
+            let srv = serve(&[], |conn, req| {
+                conn.headers(req.id, 204, &[("x-seen", &req.method)], true);
+            });
+            let r = Request::new("HEAD", &srv.url("/x"))
+                .unwrap()
+                .read_timeout(Some(T))
+                .send_reader()
+                .unwrap();
+            assert_eq!(r.status(), 204);
+            assert_eq!(r.header("x-seen"), Some("HEAD"));
+            assert!(read_all(r).unwrap().is_empty());
+            let resp = srv.get("/y").send().unwrap();
+            assert_eq!((resp.status, resp.body.len()), (204, 0));
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        /// The receive window of a body read incrementally is granted back
+        /// only as it is consumed.
+        #[test]
+        fn stream_window_credit_is_batched_and_bounded() {
+            let mut w = StreamRecvWindow::new(1000);
+            w.consume(1000);
+            assert_eq!(w.available, 0);
+            assert_eq!(w.credit(100), None, "below half a window: batched");
+            assert_eq!(w.credit(399), None);
+            assert_eq!(w.credit(1), Some(500));
+            assert_eq!(w.available, 500);
+            assert_eq!(w.credit(500), Some(500));
+            assert_eq!(w.available, 1000);
+        }
+
+        /// A queued stream's DATA goes to its queue and reopens only the
+        /// connection window; padding is granted back at once.
+        #[test]
+        fn queued_stream_data_reopens_connection_window_only() {
+            let mut conn = fake_conn();
+            let id = conn.open_stream().unwrap();
+            conn.streams.get_mut(&id).unwrap().state = StreamState::HalfClosedLocal;
+            conn.streams.get_mut(&id).unwrap().queue_mode = true;
+            conn.process_frame(synth_status_200_headers(id, false), None)
+                .unwrap();
+            // The whole stream window, in four frames.
+            let chunk = vec![1u8; 16_383];
+            for _ in 0..4 {
+                conn.process_frame(synth_data(id, &chunk, false), None)
+                    .unwrap();
+            }
+            conn.process_frame(synth_data(id, &[2, 2, 2], false), None)
+                .unwrap();
+            let s = &conn.streams[&id];
+            assert_eq!(s.queue.len(), 5);
+            assert!(s.body.is_empty());
+            assert_eq!(s.recv_window.available, 0);
+            // Only stream-0 WINDOW_UPDATEs went out.
+            let out = drain_wire_out(&conn);
+            assert!(!out.is_empty());
+            assert!(
+                out.iter()
+                    .all(|f| f.typ == F_WINDOW_UPDATE && f.stream_id == 0),
+                "{out:?}"
+            );
+            // One more byte overruns the stream window.
+            assert!(conn
+                .process_frame(synth_data(id, &[3], false), None)
+                .is_err());
+        }
+
+        /// HEADERS (and CONTINUATION) for a stream we have forgotten are
+        /// decoded for HPACK's sake and otherwise ignored; for a stream we
+        /// never opened they remain an error.
+        #[test]
+        fn headers_for_a_forgotten_stream_are_decoded_and_ignored() {
+            let mut conn = fake_conn();
+            let id = conn.open_stream().unwrap();
+            conn.streams.remove(&id);
+            // A literal with incremental indexing: it must reach the table.
+            let mut block = vec![0x40, 3];
+            block.extend_from_slice(b"x-a");
+            block.push(1);
+            block.extend_from_slice(b"1");
+            let (head, tail) = block.split_at(3);
+            conn.process_frame(
+                Frame {
+                    typ: F_HEADERS,
+                    flags: 0,
+                    stream_id: id,
+                    payload: head.to_vec(),
+                },
+                None,
+            )
+            .unwrap();
+            // Nothing else may come before the CONTINUATION.
+            assert_eq!(conn.expecting_continuation, Some(id));
+            conn.process_frame(
+                Frame {
+                    typ: F_CONTINUATION,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: id,
+                    payload: tail.to_vec(),
+                },
+                None,
+            )
+            .unwrap();
+            assert_eq!(conn.expecting_continuation, None);
+            // Index 62 is the entry that block added.
+            let id2 = conn.open_stream().unwrap();
+            conn.streams.get_mut(&id2).unwrap().state = StreamState::HalfClosedLocal;
+            conn.process_frame(
+                Frame {
+                    typ: F_HEADERS,
+                    flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+                    stream_id: id2,
+                    payload: vec![0x88, 0x80 | 62],
+                },
+                None,
+            )
+            .unwrap();
+            let got = conn.streams[&id2].response_headers.clone().unwrap();
+            assert!(
+                got.contains(&("x-a".to_string(), "1".to_string())),
+                "{got:?}"
+            );
+
+            // A stream that was never opened is still a protocol error.
+            let unopened = conn.next_stream_id;
+            assert!(conn
+                .process_frame(synth_status_200_headers(unopened, true), None)
+                .is_err());
+            assert!(conn
+                .process_frame(synth_status_200_headers(2, true), None)
+                .is_err());
+        }
+
+        /// The flood budgets are per period, so a long-lived connection is
+        /// not killed by the pings of a day, while a burst still is.
+        #[test]
+        fn flood_budget_is_per_period() {
+            let mut b = FloodBudget::default();
+            for _ in 0..MAX_PING_FRAMES {
+                b.record_control_frame(F_PING, 0).unwrap();
+            }
+            // One more within the period: a flood.
+            assert!(b.clone().record_control_frame(F_PING, 0).is_err());
+            // The same frame after the period has passed: a new period.
+            let Some(long_ago) = Instant::now().checked_sub(FLOOD_PERIOD + Duration::from_secs(1))
+            else {
+                return; // the clock has not run that long yet
+            };
+            b.period_start = Some(long_ago);
+            b.record_control_frame(F_PING, 0).unwrap();
+            assert_eq!(b.ping, 0);
+            assert!(b.period_start.unwrap().elapsed() < Duration::from_secs(5));
         }
     }
 }
