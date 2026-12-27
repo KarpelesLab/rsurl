@@ -1081,13 +1081,16 @@ impl Request {
     /// `Content-Length`) is still removed.
     ///
     /// On a direct HTTP/1.1 connection the body streams straight off the socket
-    /// (over HTTP/1.1 for both `http://` and `https://`, ALPN unset). A chunked
-    /// body is buffered once (its incremental decode is not exposed) and a
-    /// non-HTTP/1.1 transport (custom/SOCKS/HTTPS-proxy connector, or a forced
+    /// (over HTTP/1.1 for both `http://` and `https://`, ALPN unset), whatever
+    /// its framing: a chunked body is de-chunked incrementally. A non-HTTP/1.1
+    /// transport (custom/SOCKS/HTTPS-proxy connector, or a forced
     /// `--http2`/`--http3` preference) is buffered via the normal send path; the
     /// `Read` is identical either way. Redirects are followed when
     /// [`follow_redirects`](Self::follow_redirects) is set; cookie jars and
     /// Digest auth are not applied on this low-level path.
+    ///
+    /// The connection comes from, and returns to, the keep-alive pool shared
+    /// with [`send`](Self::send): see [`BodyReader`] for when it is given back.
     pub fn send_reader(self) -> Result<BodyReader> {
         self.send_reader_traced(&mut io::sink())
     }
@@ -1114,27 +1117,25 @@ impl Request {
         let mut hops_left = req.max_redirs;
         loop {
             req.apply_aws_sigv4();
-            let (head, mut bufrd, cancel) = open_h1_for_reader(&req, trace)?;
+            let H1Opened { head, mut body, .. } = open_h1_stream(&req, trace)?;
 
             // Follow a 3xx with a Location when redirects are enabled, draining
-            // the (small) intermediate body first so the socket can be dropped.
+            // the (small) intermediate body first: read to its end, the
+            // connection goes back to the pool for the next hop to reuse.
             if req.follow_redirects && is_redirect_status(head.status) {
                 if let Some(loc) = redirect_location(&head.headers) {
-                    let _ = read_body(
-                        &mut bufrd,
-                        &head.headers,
-                        &head.version,
-                        head.status,
-                        &req.method,
-                    )?;
-                    drop(bufrd);
-                    drop(cancel);
+                    body.read_capped()?;
+                    drop(body);
                     req = follow_redirect(req, head.status, loc, &mut hops_left, trace)?;
                     continue;
                 }
             }
 
-            return build_body_reader(&req, head, bufrd, cancel);
+            return Ok(BodyReader {
+                head,
+                inner: BodyInner::Stream(Box::new(body)),
+                _cancel: None,
+            });
         }
     }
 
@@ -1317,51 +1318,20 @@ impl Request {
         loop {
             req.cancel_check()?;
             let use_jar = req.jar_through_redirects || first_hop;
-            let start = std::time::Instant::now();
-            let mut timing = Timing::default();
-            // Held for this hop's connection so a `cancel()` can shut the socket
-            // down mid-read; dropped (deregistered) when the loop rebinds it.
-            let _cancel_guard;
-            // Captured before the TLS stream is type-erased into `Box<dyn Rw>`.
-            let mut tls_info: Option<TlsInfo> = None;
-            let stream: Box<dyn Rw> = if req.url.scheme == "https" {
-                let (tcp, guard, namelookup) = tcp_connect_cancellable(&req, trace)?;
-                _cancel_guard = guard;
-                timing.namelookup = namelookup;
-                timing.connect = Some(start.elapsed());
-                let opts = tls_opts_from(&req, &[])?;
-                let tls = crate::tls::connect_over_tls(tcp, &req.url.host, opts)?;
-                let appconnect = start.elapsed();
-                timing.appconnect = Some(appconnect);
-                timing.pretransfer = Some(appconnect);
-                write_tls_info(&tls, trace);
-                tls_info = Some(tls_info_from(&tls));
-                Box::new(tls)
-            } else {
-                let (tcp, guard, namelookup) = tcp_connect_cancellable(&req, trace)?;
-                _cancel_guard = guard;
-                timing.namelookup = namelookup;
-                let connect = start.elapsed();
-                timing.connect = Some(connect);
-                timing.pretransfer = Some(connect);
-                Box::new(tcp)
-            };
-            let mut bufrd = BufReader::new(stream);
-
             // Attach a jar-managed Cookie header to a snapshot of the request.
             let mut snapshot = req.clone();
             if let Some(j) = jar.as_deref_mut().filter(|_| use_jar) {
                 attach_jar_cookies(j, &mut snapshot.headers, &snapshot.url);
             }
             snapshot.apply_aws_sigv4();
-            write_request(
-                bufrd.get_mut(),
-                &snapshot,
-                via_plain_http_proxy(&req),
-                trace,
-            )?;
-            let head = read_head(&mut bufrd, trace)?;
-            timing.starttransfer = Some(start.elapsed());
+            // A pooled connection when one is parked for this origin, else a
+            // fresh dial; the stream holds the cancellation hook for this hop.
+            let H1Opened {
+                head,
+                mut body,
+                timing,
+                tls: tls_info,
+            } = open_h1_stream(&snapshot, trace)?;
             if let Some(j) = jar.as_deref_mut().filter(|_| use_jar) {
                 j.ingest_response(&req.url, &head.headers);
             }
@@ -1370,13 +1340,8 @@ impl Request {
             // head; the small redirect body is drained first).
             if req.follow_redirects && is_redirect_status(head.status) {
                 if let Some(loc) = redirect_location(&head.headers) {
-                    let _ = read_body(
-                        &mut bufrd,
-                        &head.headers,
-                        &head.version,
-                        head.status,
-                        &req.method,
-                    )?;
+                    body.read_capped()?;
+                    drop(body);
                     req = follow_redirect(req, head.status, loc, &mut hops_left, trace)?;
                     first_hop = false;
                     continue;
@@ -1418,12 +1383,13 @@ impl Request {
                         // so the decoded size is bounded by the sink / disk, not
                         // by `MAX_BODY_BYTES`.
                         let n = crate::compress::stream_decode(
-                            bufrd.by_ref().take(len),
+                            body.by_ref().take(len),
                             codec,
                             sink,
                             u64::MAX,
                         )?;
                         let _ = writeln!(trace, "* Stream-decoded {n} body bytes ({codec:?})");
+                        body.trace_disposition(trace);
                         return Ok(Response {
                             status: head.status,
                             reason: head.reason,
@@ -1437,14 +1403,9 @@ impl Request {
                     }
                 }
                 // Buffered fallback (deflate / multi-layer / chunked / unknown).
-                let body = read_body(
-                    &mut bufrd,
-                    &head.headers,
-                    &head.version,
-                    head.status,
-                    &req.method,
-                )?;
-                let (headers, body) = maybe_decode_body(head.headers, body, req.decompress, trace)?;
+                let raw = body.read_capped()?;
+                body.trace_disposition(trace);
+                let (headers, body) = maybe_decode_body(head.headers, raw, req.decompress, trace)?;
                 sink.write_all(&body)?;
                 return Ok(Response {
                     status: head.status,
@@ -1457,8 +1418,9 @@ impl Request {
                     tls: tls_info,
                 });
             }
-            let n = stream_body(&mut bufrd, sink, &head.headers, head.status, &req.method)?;
+            let n = body.copy_to(sink)?;
             let _ = writeln!(trace, "* Streamed {n} body bytes");
+            body.trace_disposition(trace);
             return Ok(Response {
                 status: head.status,
                 reason: head.reason,
@@ -1997,30 +1959,38 @@ impl Response {
 ///
 /// On a direct HTTP/1.1 connection with a `Content-Length`, chunked, or
 /// connection-close-delimited body, the bytes stream straight off the socket
-/// and are never all held in memory at once. An empty-body status and any
-/// non-HTTP/1.1 transport (a custom/SOCKS/HTTPS-proxy
-/// connector, or a forced HTTP/2/3 preference) are buffered once and then read
-/// back from memory — the `Read` interface is identical either way.
+/// and are never all held in memory at once. Any non-HTTP/1.1 transport (a
+/// custom/SOCKS/HTTPS-proxy connector, or a forced HTTP/2/3 preference) is
+/// buffered once and then read back from memory — the `Read` interface is
+/// identical either way.
+///
+/// # Connection reuse
+///
+/// A streamed HTTP/1.1 body runs on a connection from the same keep-alive pool
+/// [`Request::send`] uses. The connection goes back to the pool at the moment
+/// the body has been read to the end of its framing (the `Content-Length` is
+/// reached, or the last chunk and its trailers are consumed) — provided the
+/// response allows keep-alive — so the next request to that origin, streamed
+/// or buffered, skips the TCP and TLS handshakes. Dropping the reader before
+/// the end of the body closes the connection instead, as does a body delimited
+/// by the connection close, a `Connection: close` response, or any error.
 pub struct BodyReader {
     head: ResponseHead,
     inner: BodyInner,
-    /// Keeps the cancellation socket-shutdown registration alive while the body
-    /// streams; dropped (deregistered) with the reader. `None` when the request
-    /// carried no [`CancelToken`](crate::CancelToken) or on the buffered paths.
+    /// A cancellation registration to keep alive for the reader's lifetime.
+    /// `None` on the paths here: a buffered body has no socket left to shut
+    /// down, and a streamed HTTP/1.1 body holds its own guard (it must let go
+    /// of it the moment the connection returns to the pool).
     _cancel: Option<crate::cancel::CancelGuard>,
 }
 
 enum BodyInner {
-    /// Whole body already in memory (empty status, or a non-HTTP/1.1
-    /// transport that doesn't expose an incremental socket reader).
+    /// Whole body already in memory (a non-HTTP/1.1 transport that doesn't
+    /// expose an incremental socket reader).
     Buffered(io::Cursor<Vec<u8>>),
-    /// A `Content-Length`-bounded raw byte stream straight off the socket.
-    Length(LengthBody),
-    /// A chunked body, de-chunked incrementally off the socket.
-    Chunked(ChunkedBody),
-    /// A connection-close-delimited stream, read to the transport close
-    /// (unbounded — the caller/sink bounds it, unlike the buffered path).
-    Eof(EofBody),
+    /// An HTTP/1.1 body streamed off its connection by the sans-IO core,
+    /// whatever its framing (`Content-Length`, chunked, or connection close).
+    Stream(Box<H1Stream>),
 }
 
 impl BodyReader {
@@ -2046,138 +2016,457 @@ impl Read for BodyReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.inner {
             BodyInner::Buffered(c) => c.read(buf),
-            BodyInner::Length(l) => l.read(buf),
-            BodyInner::Chunked(c) => c.read(buf),
-            BodyInner::Eof(t) => t.read(buf),
+            BodyInner::Stream(s) => s.read(buf),
         }
     }
 }
 
-/// A `Content-Length`-bounded body reader. Unlike a bare [`io::Take`], it
-/// surfaces a premature EOF (the peer closed before delivering the promised
-/// length) as an [`io::ErrorKind::UnexpectedEof`] rather than a silent short
-/// read, mirroring the buffered path's truncation rejection.
-struct LengthBody {
-    src: BufReader<Box<dyn Rw>>,
-    remaining: u64,
+/// What a pooled or freshly dialed HTTP/1.1 connection carries besides its
+/// socket: nothing for plaintext, the live sans-IO TLS engine for `https://`
+/// (exactly what [`crate::pool::core_tls`] parks).
+enum H1Transport {
+    Plain,
+    Tls(Box<crate::pool::CoreTlsEngine>),
 }
 
-impl Read for LengthBody {
+/// The sans-IO machine of one HTTP/1.1 exchange, bare or wrapped in TLS.
+enum H1Machine {
+    Plain(Box<ClientExchange>),
+    Tls(Box<crate::proto::tls::TlsClient<crate::pool::CoreTlsEngine, ClientExchange>>),
+}
+
+impl H1Machine {
+    /// The next event the machine already has queued. Performs no I/O.
+    fn poll_event(&mut self) -> Option<Http1Event> {
+        use crate::io::Machine;
+        match self {
+            H1Machine::Plain(m) => m.poll_event(),
+            H1Machine::Tls(m) => m.poll_event(),
+        }
+    }
+}
+
+/// An HTTP/1.1 response body being streamed off its connection: the socket, the
+/// sans-IO exchange ([`ClientExchange`], under [`TlsClient`] for `https://`) and
+/// the pull-form blocking driver ([`Pump`]) that steps it on demand. This is the
+/// streamed counterpart of [`run_plain_core`]/[`run_https_core`] — the same
+/// machines, driven one event at a time so the caller reads the body as it
+/// arrives — and it is what [`Request::send_reader`], [`Request::send_download`]
+/// and [`Request::send_streaming`] read from over HTTP/1.1.
+///
+/// The connection is given back to the pool the moment the machine reports the
+/// end of the body's framing and the response permits keep-alive (`pool_key` is
+/// `Some`). Dropping the stream earlier drops the socket: a half-read body is
+/// never pooled.
+///
+/// [`TlsClient`]: crate::proto::tls::TlsClient
+/// [`Pump`]: crate::io::blocking::Pump
+struct H1Stream {
+    /// The live connection; `None` once it was released to the pool, closed at
+    /// the end of the body, or dropped after a failure.
+    conn: Option<(TcpStream, H1Machine)>,
+    pump: crate::io::blocking::Pump,
+    /// Body bytes decoded off the wire and not yet handed to the reader.
+    chunk: Vec<u8>,
+    pos: usize,
+    /// The end of the body's framing has been observed.
+    done: bool,
+    /// An error found while finishing a body whose last bytes are still in
+    /// `chunk`; reported once those bytes have been read.
+    deferred: Option<Error>,
+    /// Where to park the connection at the end of the body; `None` when the
+    /// request or the response rules pooling out.
+    pool_key: Option<crate::pool::Key>,
+    /// The body is framed by the connection close (so over TLS its end is only
+    /// trusted after a `close_notify`).
+    close_delimited: bool,
+    /// Whether the connection went back to the pool.
+    pooled: bool,
+    /// Lets a `cancel()` shut the socket down mid-read. Dropped before the
+    /// connection is pooled, so a later cancel can't hit its next user.
+    cancel: Option<crate::cancel::CancelGuard>,
+}
+
+impl H1Stream {
+    /// Pump the connection until the machine yields its next event.
+    fn next_event(&mut self) -> Result<Option<Http1Event>> {
+        let Some((tcp, machine)) = self.conn.as_mut() else {
+            return Ok(None);
+        };
+        match machine {
+            H1Machine::Plain(m) => self.pump.next_event(&mut **m, tcp, |_| {}),
+            H1Machine::Tls(m) => self.pump.next_event(&mut **m, tcp, |_| {}),
+        }
+    }
+
+    /// Take everything the machine has already decoded, without reading the
+    /// socket. The end of a `Content-Length` body is queued together with its
+    /// last bytes, so this is what returns the connection to the pool for a
+    /// caller that reads exactly the announced length and never asks for the
+    /// trailing `Ok(0)`.
+    fn absorb_ready(&mut self) {
+        while let Some((_, machine)) = self.conn.as_mut() {
+            match machine.poll_event() {
+                Some(Http1Event::Body(more)) => self.chunk.extend_from_slice(&more),
+                Some(Http1Event::End) => {
+                    if let Err(e) = self.finish() {
+                        self.deferred = Some(e);
+                    }
+                    return;
+                }
+                Some(_) => {}
+                None => return,
+            }
+        }
+    }
+
+    /// The body is complete: release the connection to the pool when allowed,
+    /// otherwise close it.
+    fn finish(&mut self) -> Result<()> {
+        self.done = true;
+        // Deregister first: once pooled, the socket belongs to its next user.
+        self.cancel = None;
+        let Some((tcp, machine)) = self.conn.take() else {
+            return Ok(());
+        };
+        let key = self.pool_key.take();
+        match machine {
+            H1Machine::Plain(_) => {
+                if let Some(key) = key {
+                    crate::pool::core_plain()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release(key, tcp);
+                    self.pooled = true;
+                }
+            }
+            H1Machine::Tls(tls) => {
+                // TLS-1 (as in `run_https_core`): a body framed by the
+                // connection close is only complete if that close was
+                // authenticated with `close_notify`.
+                if self.close_delimited && !tls.received_close_notify() {
+                    return Err(Error::UnexpectedEof);
+                }
+                if let Some(key) = key {
+                    crate::pool::core_tls()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release(key, (tcp, tls.into_engine()));
+                    self.pooled = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Make body bytes available in `chunk`, reading the socket as needed.
+    /// `Ok(false)` is the end of the body.
+    fn fill(&mut self) -> Result<bool> {
+        loop {
+            if self.pos < self.chunk.len() {
+                return Ok(true);
+            }
+            self.chunk.clear();
+            self.pos = 0;
+            if self.done {
+                return match self.deferred.take() {
+                    Some(e) => Err(e),
+                    None => Ok(false),
+                };
+            }
+            if self.conn.is_none() {
+                // A previous read failed and the connection is gone.
+                return Err(Error::UnexpectedEof);
+            }
+            match self.next_event() {
+                Ok(Some(Http1Event::Body(bytes))) => {
+                    self.chunk = bytes;
+                    self.absorb_ready();
+                }
+                Ok(Some(Http1Event::End)) | Ok(None) => self.finish()?,
+                // The head was consumed by `start_h1_stream`; streaming mode
+                // never emits the buffered one-shot response.
+                Ok(Some(Http1Event::Head(_))) | Ok(Some(Http1Event::Response { .. })) => {}
+                Err(e) => {
+                    // The caller's read timeout leaves the exchange intact, so
+                    // the read can be retried; anything else is fatal to the
+                    // connection, which must then never be pooled.
+                    let timed_out = matches!(&e, Error::Io(io_err) if matches!(
+                        io_err.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ));
+                    if !timed_out {
+                        self.conn = None;
+                        self.cancel = None;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Stream the rest of the body to `sink`, returning the byte count.
+    fn copy_to(&mut self, sink: &mut dyn Write) -> Result<u64> {
+        let mut total = 0u64;
+        while self.fill()? {
+            let bytes = &self.chunk[self.pos..];
+            sink.write_all(bytes)?;
+            total = total.saturating_add(bytes.len() as u64);
+            self.pos = self.chunk.len();
+        }
+        Ok(total)
+    }
+
+    /// Read the rest of the body into memory, bounded by [`MAX_BODY_BYTES`] like
+    /// the buffered path — for the small bodies the streamed paths still have to
+    /// hold whole (a redirect's body, a body whose `Content-Encoding` can't be
+    /// decoded incrementally).
+    fn read_capped(&mut self) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        while self.fill()? {
+            let bytes = &self.chunk[self.pos..];
+            if body.len() + bytes.len() > MAX_BODY_BYTES {
+                return Err(Error::BadResponse("body too large".into()));
+            }
+            body.extend_from_slice(bytes);
+            self.pos = self.chunk.len();
+        }
+        Ok(body)
+    }
+
+    /// Say in the `-v` trace what became of the connection.
+    fn trace_disposition(&self, trace: &mut dyn Write) {
+        if self.pooled {
+            let _ = writeln!(trace, "* Connection kept alive (pooled)");
+        } else {
+            let _ = writeln!(trace, "* Connection closed");
+        }
+    }
+}
+
+impl Read for H1Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 {
+        if buf.is_empty() || !self.fill().map_err(error_to_io)? {
             return Ok(0);
         }
-        let cap = self.remaining.min(buf.len() as u64) as usize;
-        let n = self.src.read(&mut buf[..cap])?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "response body truncated before Content-Length",
-            ));
-        }
-        self.remaining -= n as u64;
+        let n = buf.len().min(self.chunk.len() - self.pos);
+        buf[..n].copy_from_slice(&self.chunk[self.pos..self.pos + n]);
+        self.pos += n;
         Ok(n)
     }
 }
 
-/// A read head, the connection it arrived on (body still unread), and the
-/// cancellation guard to keep alive while the body streams — what
-/// [`open_h1_for_reader`] hands back to [`Request::send_reader`].
-type OpenedBody = (
-    ResponseHead,
-    BufReader<Box<dyn Rw>>,
-    Option<crate::cancel::CancelGuard>,
-);
-
-/// Connect (HTTP/1.1, ALPN unset), write the request, and read the response
-/// head, leaving the body unread in the returned [`BufReader`]. The cancel
-/// guard (if any) is returned so the caller can keep it alive for the body's
-/// lifetime. Direct, no-proxy use only — the streaming [`Request::send_reader`]
-/// path; everything else buffers via [`buffered_body_reader`].
-fn open_h1_for_reader(req: &Request, trace: &mut dyn Write) -> Result<OpenedBody> {
-    let (tcp, guard, _namelookup) = tcp_connect_cancellable(req, trace)?;
-    let stream: Box<dyn Rw> = if req.url.scheme == "https" {
-        let opts = tls_opts_from(req, &[])?;
-        let tls = crate::tls::connect_over_tls(tcp, &req.url.host, opts)?;
-        write_tls_info(&tls, trace);
-        Box::new(tls)
-    } else {
-        Box::new(tcp)
-    };
-    let mut bufrd = BufReader::new(stream);
-    write_request(bufrd.get_mut(), req, via_plain_http_proxy(req), trace)?;
-    let head = read_head(&mut bufrd, trace)?;
-    Ok((head, bufrd, guard))
+/// A response head with its body still on the wire — what [`open_h1_stream`]
+/// hands the streamed entry points.
+struct H1Opened {
+    head: ResponseHead,
+    body: H1Stream,
+    /// Per-hop timing marks; all `None` on a reused connection (like `send`).
+    timing: Timing,
+    /// Negotiated TLS parameters, for `https://`.
+    tls: Option<TlsInfo>,
 }
 
-/// Turn a read head + its connection into a [`BodyReader`], choosing the body
-/// framing the same way [`read_body`] does: an empty-body status yields nothing,
-/// a chunked body is de-chunked incrementally, a `Content-Length` body streams
-/// off the socket bounded by the
-/// length, and anything else streams until connection close. `Content-Encoding`
-/// is never touched — the bytes stay raw.
-fn build_body_reader(
-    req: &Request,
-    head: ResponseHead,
-    bufrd: BufReader<Box<dyn Rw>>,
-    cancel: Option<crate::cancel::CancelGuard>,
-) -> Result<BodyReader> {
-    // RFC 9110: HEAD and these statuses never carry a body.
-    let has_body = !(req.method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&head.status)
-        || head.status == 204
-        || head.status == 304);
-    let (inner, cancel) = if !has_body {
-        (BodyInner::Buffered(io::Cursor::new(Vec::new())), None)
-    } else {
-        // RFC 9112 §6.1: Transfer-Encoding + Content-Length together is a
-        // smuggling vector — reject rather than pick a framing.
-        let has_te = head
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
-        let has_cl = head
-            .headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
-        if has_te && has_cl {
-            return Err(Error::BadResponse(
-                "both Transfer-Encoding and Content-Length present".into(),
-            ));
-        }
+/// Send `req` over HTTP/1.1 (ALPN unset) and return once the response head has
+/// arrived, leaving the body to be streamed off the returned [`H1Stream`].
+/// Direct, no-proxy use only (the streamed entry points buffer everything else).
+///
+/// Connection handling is `send`'s: a pool-eligible request
+/// ([`h1_pool_eligible`]) first tries a warm connection parked under
+/// [`pool_key_for`]; one that turns out stale — it failed before any response
+/// arrived, in a way [`stale_or_hard`] classifies as the peer having hung up —
+/// is retried once on a fresh dial. Past the head nothing is ever replayed.
+fn open_h1_stream(req: &Request, trace: &mut dyn Write) -> Result<H1Opened> {
+    let https = req.url.scheme == "https";
+    // Built once: a stale-connection retry resends exactly the same bytes.
+    let mut request_bytes = Vec::new();
+    write_request(&mut request_bytes, req, via_plain_http_proxy(req), trace)?;
 
-        let chunked = head.headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")
-        });
-        // A `BodyReader` streams off the socket; the body is never held in
-        // memory, so it is NOT bounded by `MAX_BODY_BYTES` (the caller — e.g. a
-        // file sink — bounds it). This lets `send_reader` / `download_resumable`
-        // fetch files larger than the in-memory cap that governs the buffered
-        // `send` path.
-        let inner = if chunked {
-            // De-chunked incrementally off the socket.
-            BodyInner::Chunked(ChunkedBody {
-                src: bufrd,
-                remaining: 0,
-                done: false,
-            })
-        } else {
-            match parse_content_length(&head.headers)? {
-                Some(len) => BodyInner::Length(LengthBody {
-                    src: bufrd,
-                    remaining: len,
-                }),
-                // No Content-Length, not chunked — connection-close-delimited.
-                None => BodyInner::Eof(EofBody { src: bufrd }),
+    let may_pool = h1_pool_eligible(req);
+    if may_pool {
+        if let Some((tcp, transport)) = h1_pool_checkout(req) {
+            let _ = writeln!(trace, "* Reusing existing connection from pool");
+            let cancel = register_cancel(req, &tcp);
+            // Every failure of this call precedes the response head, so the
+            // "no response had started" condition of the retry rule holds.
+            match start_h1_stream(
+                tcp,
+                transport,
+                req,
+                request_bytes.clone(),
+                true,
+                cancel,
+                trace,
+            ) {
+                Ok((head, body, tls)) => {
+                    return Ok(H1Opened {
+                        head,
+                        body,
+                        timing: Timing::default(),
+                        tls,
+                    })
+                }
+                Err(e) => match stale_or_hard(e) {
+                    PooledError::Stale(why) => {
+                        let _ =
+                            writeln!(trace, "* Pooled connection unusable ({why}); reconnecting");
+                        // fall through to a fresh dial
+                    }
+                    PooledError::Hard(e) => return Err(e),
+                },
             }
-        };
-        (inner, cancel)
+        }
+    }
+
+    let start = std::time::Instant::now();
+    let mut timing = Timing::default();
+    let (mut tcp, cancel, namelookup) = tcp_connect_cancellable(req, trace)?;
+    timing.namelookup = namelookup;
+    let connect = start.elapsed();
+    timing.connect = Some(connect);
+    timing.pretransfer = Some(connect);
+    let transport = if https {
+        let engine = core_tls_handshake(&mut tcp, req, trace)?;
+        let appconnect = start.elapsed();
+        timing.appconnect = Some(appconnect);
+        timing.pretransfer = Some(appconnect);
+        H1Transport::Tls(Box::new(engine))
+    } else {
+        H1Transport::Plain
     };
-    Ok(BodyReader {
+    let (head, body, tls) =
+        start_h1_stream(tcp, transport, req, request_bytes, may_pool, cancel, trace)?;
+    timing.starttransfer = Some(start.elapsed());
+    Ok(H1Opened {
         head,
-        inner,
-        _cancel: cancel,
+        body,
+        timing,
+        tls,
     })
+}
+
+/// Run the request half of one streamed exchange on an established connection
+/// (for TLS: handshake done, peer verified): send `request_bytes`, read up to
+/// the response head. `may_pool` says whether the *request* allows the
+/// connection to be parked afterwards; the response gets its say here
+/// ([`head_is_reusable`]). A response without a body is complete on return, its
+/// connection already back in the pool.
+fn start_h1_stream(
+    tcp: TcpStream,
+    transport: H1Transport,
+    req: &Request,
+    request_bytes: Vec<u8>,
+    may_pool: bool,
+    cancel: Option<crate::cancel::CancelGuard>,
+    trace: &mut dyn Write,
+) -> Result<(ResponseHead, H1Stream, Option<TlsInfo>)> {
+    let method = effective_method(req);
+    let exchange = ClientExchange::new_streaming(&method, request_bytes);
+    let (machine, tls) = match transport {
+        H1Transport::Plain => (H1Machine::Plain(Box::new(exchange)), None),
+        H1Transport::Tls(engine) => {
+            let client = crate::proto::tls::TlsClient::new(*engine, exchange);
+            let params = client.tls_params();
+            let info = TlsInfo {
+                version: params.version,
+                cipher_suite: params.cipher_suite,
+                alpn: params.alpn,
+                peer_certificates: params.peer_certificates,
+            };
+            (H1Machine::Tls(Box::new(client)), Some(info))
+        }
+    };
+    let mut body = H1Stream {
+        conn: Some((tcp, machine)),
+        pump: crate::io::blocking::Pump::new(),
+        chunk: Vec::new(),
+        pos: 0,
+        done: false,
+        deferred: None,
+        pool_key: None,
+        close_delimited: false,
+        pooled: false,
+        cancel,
+    };
+    let head = loop {
+        match body.next_event()? {
+            Some(Http1Event::Head(head)) => break head,
+            Some(_) => {}
+            None => return Err(Error::UnexpectedEof),
+        }
+    };
+    trace_response_head(trace, &head);
+    if may_pool && head_is_reusable(&req.method, &head.version, head.status, &head.headers) {
+        body.pool_key = Some(pool_key_for(req));
+    }
+    body.close_delimited = body_is_close_delimited(&method, head.status, &head.headers);
+    // A bodiless response (HEAD, 204, 304, `Content-Length: 0`) ends with its
+    // head; whatever body bytes came along with the head are taken now too.
+    body.absorb_ready();
+    Ok((head, body, tls))
+}
+
+/// Check a warm HTTP/1.1 connection for `req` out of the pool `send` uses.
+fn h1_pool_checkout(req: &Request) -> Option<(TcpStream, H1Transport)> {
+    if req.url.scheme == "https" {
+        core_pool_checkout_tls(req).map(|(tcp, engine)| (tcp, H1Transport::Tls(Box::new(engine))))
+    } else {
+        core_pool_checkout_plain(req).map(|tcp| (tcp, H1Transport::Plain))
+    }
+}
+
+/// Run the TLS handshake of a fresh connection to completion on the sans-IO
+/// engine and apply the post-handshake trust policy
+/// ([`verify_core_peer_certificates`]: pinning, verify callback, SAN check)
+/// *before* any request byte is sent. The returned engine is ready to carry an
+/// exchange in a [`TlsClient`](crate::proto::tls::TlsClient), exactly like one
+/// checked out of the pool.
+fn core_tls_handshake(
+    tcp: &mut TcpStream,
+    req: &Request,
+    trace: &mut dyn Write,
+) -> Result<crate::pool::CoreTlsEngine> {
+    use crate::proto::tls::TlsEngine;
+    let mut opts = tls_opts_from(req, &[])?;
+    let pins = opts.pinned_spki_sha256.clone();
+    let mut engine = crate::tls::build_client_engine(&req.url.host, &mut opts)?;
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 16 * 1024];
+    loop {
+        out.clear();
+        engine.drain_outgoing(&mut out);
+        if !out.is_empty() {
+            tcp.write_all(&out)?;
+        }
+        if !engine.is_handshaking() {
+            break;
+        }
+        match tcp.read(&mut scratch) {
+            Ok(0) => return Err(Error::UnexpectedEof),
+            Ok(n) => engine.feed_incoming(&scratch[..n])?,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "read timed out",
+                )));
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    let params = engine.tls_params();
+    write_tls_params(
+        params.version,
+        params.alpn.as_deref(),
+        &params.peer_certificates,
+        trace,
+    );
+    verify_core_peer_certificates(&params.peer_certificates, req, &pins)?;
+    Ok(engine)
 }
 
 /// Buffered fallback for [`Request::send_reader`] on transports that don't
@@ -2311,7 +2600,7 @@ fn send_plain_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response>
     // Pooling is only safe on direct connections (see `send_plain`): a proxied
     // socket multiplexes origins via absolute-form lines and mixes badly with
     // per-origin `Proxy-Authorization:`.
-    let direct = req.proxy.is_none() || proxy_bypassed(req);
+    let direct = h1_pool_eligible(req);
     if direct {
         if let Some(stream) = core_pool_checkout_plain(req) {
             let _ = writeln!(trace, "* Reusing existing connection from pool");
@@ -2503,8 +2792,7 @@ fn run_plain_core(
 #[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
 fn send_https_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response> {
     // Direct, pool-eligible requests may reuse a warm TLS session.
-    let direct = req.proxy.is_none() || proxy_bypassed(req);
-    let may_pool = direct && tls_pool_eligible(req);
+    let may_pool = h1_pool_eligible(req);
     if may_pool {
         if let Some((tcp, engine)) = core_pool_checkout_tls(req) {
             let _ = writeln!(trace, "* Reusing existing TLS connection from pool");
@@ -2809,10 +3097,29 @@ pub(crate) fn pool_key_for(req: &Request) -> crate::pool::Key {
 
 /// Check out a warm plaintext socket for the sans-IO core path, if one is parked.
 fn core_pool_checkout_plain(req: &Request) -> Option<TcpStream> {
-    crate::pool::core_plain()
+    let tcp = crate::pool::core_plain()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .checkout(&pool_key_for(req))
+        .checkout(&pool_key_for(req))?;
+    adopt_pooled_socket(req, &tcp).then_some(tcp)
+}
+
+/// Give a socket checked out of the pool this request's I/O timeouts: it still
+/// carries those of the request that parked it. `false` (drop the socket, dial
+/// fresh) if they can't be applied.
+fn adopt_pooled_socket(req: &Request, tcp: &TcpStream) -> bool {
+    tcp.set_read_timeout(req.read_timeout).is_ok()
+        && tcp.set_write_timeout(req.read_timeout).is_ok()
+}
+
+/// The single request-side gate of the HTTP/1.1 connection pool, shared by the
+/// buffered ([`send_plain_via_core`]/[`send_https_via_core`]) and the streamed
+/// ([`open_h1_stream`]) paths: a direct connection — a proxied socket carries
+/// several origins and mixes badly with per-origin `Proxy-Authorization` — and,
+/// for `https://`, the default TLS posture ([`tls_pool_eligible`]).
+fn h1_pool_eligible(req: &Request) -> bool {
+    let direct = req.connector.is_direct() && (req.proxy.is_none() || proxy_bypassed(req));
+    direct && (req.url.scheme != "https" || tls_pool_eligible(req))
 }
 
 /// Check out a warm TLS session (socket + engine) for the sans-IO core path.
@@ -2822,10 +3129,11 @@ fn core_pool_checkout_tls(req: &Request) -> Option<crate::pool::CoreTlsConn> {
     if !tls_pool_eligible(req) {
         return None;
     }
-    crate::pool::core_tls()
+    let (tcp, engine) = crate::pool::core_tls()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .checkout(&pool_key_for(req))
+        .checkout(&pool_key_for(req))?;
+    adopt_pooled_socket(req, &tcp).then_some((tcp, engine))
 }
 
 /// True iff this request's TLS posture matches what a pooled socket can be
@@ -2874,13 +3182,25 @@ pub(crate) fn tls_pool_eligible(req: &Request) -> bool {
 /// (reusable) from "no body framing because the server intends to close"
 /// (not reusable).
 fn response_is_reusable(method: &str, resp: &Response) -> bool {
+    head_is_reusable(method, &resp.version, resp.status, &resp.headers)
+}
+
+/// [`response_is_reusable`] on the parts of a response head, for the streamed
+/// paths, which decide before the body is read (and then pool only once it has
+/// been read to the end of its framing).
+fn head_is_reusable(
+    method: &str,
+    version: &str,
+    status: u16,
+    headers: &[(String, String)],
+) -> bool {
     // Interim heads are skipped by the parser, so a 1xx here is `101 Switching
     // Protocols`: the connection now speaks another protocol and is never
     // reusable for HTTP/1.1.
-    if (100..200).contains(&resp.status) {
+    if (100..200).contains(&status) {
         return false;
     }
-    let conn_close = resp.headers.iter().any(|(k, v)| {
+    let conn_close = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("connection")
             && v.split(',')
                 .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
@@ -2888,21 +3208,20 @@ fn response_is_reusable(method: &str, resp: &Response) -> bool {
     if conn_close {
         return false;
     }
-    let has_framing = resp.headers.iter().any(|(k, v)| {
+    let has_framing = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("content-length")
             || (k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked"))
     });
-    let no_body_allowed =
-        method.eq_ignore_ascii_case("HEAD") || resp.status == 204 || resp.status == 304;
+    let no_body_allowed = method.eq_ignore_ascii_case("HEAD") || status == 204 || status == 304;
     if !has_framing && !no_body_allowed {
         // Close-delimited body: server signalled end-of-message by closing.
         return false;
     }
-    if resp.version == "HTTP/1.1" {
+    if version == "HTTP/1.1" {
         true
     } else {
         // HTTP/1.0 — must see explicit keep-alive.
-        resp.headers.iter().any(|(k, v)| {
+        headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("connection")
                 && v.split(',')
                     .any(|tok| tok.trim().eq_ignore_ascii_case("keep-alive"))
@@ -3358,19 +3677,19 @@ pub(crate) fn tcp_connect_cancellable(
     Option<Duration>,
 )> {
     let (stream, namelookup) = tcp_connect_inner(req, trace)?;
-    let guard = match &req.cancel {
-        Some(token) => {
-            if let Ok(shut) = stream.try_clone() {
-                Some(token.register(Box::new(move || {
-                    let _ = shut.shutdown(std::net::Shutdown::Both);
-                })))
-            } else {
-                None
-            }
-        }
-        None => None,
-    };
+    let guard = register_cancel(req, &stream);
     Ok((stream, guard, namelookup))
+}
+
+/// Register a hook on the request's [`crate::CancelToken`] (if any) that shuts
+/// `stream` down through a cloned handle, unblocking a read parked on it. Keep
+/// the guard exactly as long as this request owns the socket.
+fn register_cancel(req: &Request, stream: &TcpStream) -> Option<crate::cancel::CancelGuard> {
+    let token = req.cancel.as_ref()?;
+    let shut = stream.try_clone().ok()?;
+    Some(token.register(Box::new(move || {
+        let _ = shut.shutdown(std::net::Shutdown::Both);
+    })))
 }
 
 /// Open a TCP socket pointed at whatever the next-hop endpoint actually
@@ -3533,10 +3852,26 @@ pub(crate) fn write_tls_info<S: Read + Write>(
     tls: &crate::tls::TlsStream<S>,
     trace: &mut dyn Write,
 ) {
-    if let Some(v) = tls.negotiated_version() {
+    write_tls_params(
+        tls.negotiated_version(),
+        tls.alpn_selected(),
+        tls.peer_certificates(),
+        trace,
+    );
+}
+
+/// [`write_tls_info`] on the bare negotiated parameters, for the sans-IO core
+/// paths, which hold an engine rather than a [`crate::tls::TlsStream`].
+fn write_tls_params(
+    version: Option<crate::tls::ProtocolVersion>,
+    alpn: Option<&[u8]>,
+    certs: &[Vec<u8>],
+    trace: &mut dyn Write,
+) {
+    if let Some(v) = version {
         let _ = writeln!(trace, "* SSL connection using {v:?}");
     }
-    match tls.alpn_selected() {
+    match alpn {
         Some(p) => {
             let _ = writeln!(
                 trace,
@@ -3548,7 +3883,6 @@ pub(crate) fn write_tls_info<S: Read + Write>(
             let _ = writeln!(trace, "* ALPN: no protocol negotiated");
         }
     }
-    let certs = tls.peer_certificates();
     let _ = writeln!(trace, "* Server certificate chain: {} cert(s)", certs.len());
     for (i, der) in certs.iter().enumerate() {
         match purecrypto::x509::Certificate::from_der(der.clone()) {
@@ -4255,103 +4589,14 @@ fn read_chunked<R: BufRead>(r: &mut R) -> Result<Vec<u8>> {
     Ok(body)
 }
 
-/// Incremental de-chunking [`Read`] adapter over a chunked body, so
-/// [`BodyReader`] can stream a chunked response without buffering it.
-struct ChunkedBody {
-    src: BufReader<Box<dyn Rw>>,
-    /// Data bytes left in the current chunk (0 = a size line comes next).
-    remaining: u64,
-    /// The terminating `0` chunk and trailers have been consumed.
-    done: bool,
-}
-
-impl ChunkedBody {
-    fn fill(&mut self) -> Result<()> {
-        let size = read_chunk_size(&mut self.src)?;
-        if size == 0 {
-            drain_chunk_trailers(&mut self.src)?;
-            self.done = true;
-        } else {
-            self.remaining = size;
-        }
-        Ok(())
-    }
-}
-
+/// Map a transfer error to the `io::Error` a [`Read`] has to report.
 fn error_to_io(e: Error) -> io::Error {
     match e {
         Error::Io(e) => e,
-        Error::UnexpectedEof => io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "response body truncated mid-chunk",
-        ),
+        Error::UnexpectedEof => {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "response body truncated")
+        }
         other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
-    }
-}
-
-impl Read for ChunkedBody {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            if self.done {
-                return Ok(0);
-            }
-            self.fill().map_err(error_to_io)?;
-            if self.done {
-                return Ok(0);
-            }
-        }
-        let cap = self.remaining.min(buf.len() as u64) as usize;
-        let n = self.src.read(&mut buf[..cap])?;
-        if n == 0 {
-            return Err(error_to_io(Error::UnexpectedEof));
-        }
-        self.remaining -= n as u64;
-        if self.remaining == 0 {
-            read_chunk_crlf(&mut self.src).map_err(error_to_io)?;
-        }
-        Ok(n)
-    }
-}
-
-/// A connection-close-delimited body reader that, like [`read_body`], rejects
-/// a TLS transport EOF without `close_notify` (TLS-1) instead of reporting a
-/// possibly attacker-truncated body as a clean end.
-struct EofBody {
-    src: BufReader<Box<dyn Rw>>,
-}
-
-impl Read for EofBody {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.src.read(buf)?;
-        if n == 0 && !buf.is_empty() && self.src.get_ref().truncated() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "TLS connection closed without close_notify; body may be truncated",
-            ));
-        }
-        Ok(n)
-    }
-}
-
-/// Any bidirectional byte stream — lets the streaming download path hold a
-/// plain or TLS connection behind one boxed type. `truncated()` reports
-/// whether the stream closed without a TLS `close_notify` (TLS-1); only the
-/// two concrete types we actually box are implemented, so the boxed value can
-/// answer the question without downcasting.
-trait Rw: Read + Write + Send {
-    /// See [`TruncationAware::response_truncated`]. Default `false` for the
-    /// plaintext transport, which has no `close_notify` to miss.
-    fn truncated(&self) -> bool {
-        false
-    }
-}
-impl Rw for TcpStream {}
-impl Rw for crate::tls::TlsStream<TcpStream> {
-    fn truncated(&self) -> bool {
-        self.was_truncated()
     }
 }
 
@@ -4394,12 +4639,6 @@ impl TruncationAware for crate::tls::TlsStream<Box<dyn NetStream>> {
     }
 }
 
-impl TruncationAware for Box<dyn Rw> {
-    fn response_truncated(&self) -> bool {
-        (**self).truncated()
-    }
-}
-
 impl<R: TruncationAware + ?Sized> TruncationAware for BufReader<R> {
     fn response_truncated(&self) -> bool {
         self.get_ref().response_truncated()
@@ -4411,73 +4650,6 @@ impl TruncationAware for std::io::Cursor<Vec<u8>> {
     fn response_truncated(&self) -> bool {
         false
     }
-}
-
-/// Stream the response body to `sink` instead of buffering it, returning the
-/// number of bytes written. Mirrors [`read_body`]'s framing (no-body statuses,
-/// chunked, Content-Length, EOF) but does not decompress — callers use this
-/// only when there is no `Content-Encoding`.
-fn stream_body<R: BufRead + TruncationAware, W: Write + ?Sized>(
-    r: &mut R,
-    sink: &mut W,
-    headers: &[(String, String)],
-    status: u16,
-    method: &str,
-) -> Result<u64> {
-    if method.eq_ignore_ascii_case("HEAD")
-        || (100..200).contains(&status)
-        || status == 204
-        || status == 304
-    {
-        return Ok(0);
-    }
-    let chunked = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")
-    });
-    if chunked {
-        return stream_chunked(r, sink);
-    }
-    // Streaming straight to the sink: unlike the buffered path, the body is
-    // never held in memory, so it is NOT bounded by `MAX_BODY_BYTES` (the sink /
-    // disk is the natural bound). A legitimately large file is not truncated.
-    match parse_content_length(headers)? {
-        Some(len) => {
-            let n = io::copy(&mut r.by_ref().take(len), sink)?;
-            if n < len {
-                return Err(Error::UnexpectedEof);
-            }
-            Ok(n)
-        }
-        None => {
-            // EOF-delimited: see the TLS-1 note in `read_body`. Reject a body
-            // whose framing close was an unauthenticated transport EOF.
-            let n = io::copy(&mut r.by_ref().take(u64::MAX), sink)?;
-            if r.response_truncated() {
-                return Err(Error::UnexpectedEof);
-            }
-            Ok(n)
-        }
-    }
-}
-
-/// Stream a chunked body to `sink` (mirrors [`read_chunked`]).
-fn stream_chunked<R: BufRead, W: Write + ?Sized>(r: &mut R, sink: &mut W) -> Result<u64> {
-    let mut total: u64 = 0;
-    loop {
-        let size = read_chunk_size(r)?;
-        // Streaming to the sink: no in-memory cap on the aggregate body size.
-        if size == 0 {
-            drain_chunk_trailers(r)?;
-            break;
-        }
-        let copied = io::copy(&mut r.by_ref().take(size), sink)?;
-        if copied < size {
-            return Err(Error::UnexpectedEof);
-        }
-        read_chunk_crlf(r)?;
-        total = total.saturating_add(size);
-    }
-    Ok(total)
 }
 
 #[cfg(test)]
@@ -5068,18 +5240,6 @@ mod tests {
     }
 
     #[test]
-    fn stream_body_rejects_truncated_eof_delimited() {
-        let headers: Vec<(String, String)> = vec![];
-        let mut r = TruncReader {
-            inner: std::io::Cursor::new(b"partial".to_vec()),
-            truncated: true,
-        };
-        let mut sink: Vec<u8> = Vec::new();
-        let err = stream_body(&mut r, &mut sink, &headers, 200, "GET").unwrap_err();
-        assert!(matches!(err, Error::UnexpectedEof));
-    }
-
-    #[test]
     fn read_line_capped_errors_on_overlong_line() {
         use std::io::Cursor;
         // A line with no '\n' that exceeds the cap must error, not grow forever.
@@ -5199,22 +5359,6 @@ mod tests {
         }
         let mut r = BufReader::new(Cursor::new(payload));
         let err = read_chunked(&mut r).unwrap_err();
-        assert!(matches!(err, Error::BadResponse(_)), "got {err:?}");
-    }
-
-    #[test]
-    fn stream_chunked_rejects_oversized_trailer_block() {
-        use std::io::Cursor;
-        let mut payload = Vec::new();
-        payload.extend_from_slice(b"0\r\n");
-        let line = b"X-Trailer: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
-        let reps = (MAX_HEADER_BYTES / line.len()) + 16;
-        for _ in 0..reps {
-            payload.extend_from_slice(line);
-        }
-        let mut r = BufReader::new(Cursor::new(payload));
-        let mut sink = Vec::new();
-        let err = stream_chunked(&mut r, &mut sink).unwrap_err();
         assert!(matches!(err, Error::BadResponse(_)), "got {err:?}");
     }
 
@@ -6252,7 +6396,7 @@ mod tests {
             .unwrap()
             .send_reader()
             .unwrap();
-        assert!(matches!(reader.inner, BodyInner::Chunked(_)));
+        assert!(matches!(reader.inner, BodyInner::Stream(_)));
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"hello world");
@@ -6268,6 +6412,598 @@ mod tests {
             .unwrap();
         let err = reader.read_to_end(&mut Vec::new()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    // --- Streamed HTTP/1.1 responses on pooled connections (issue #40) ---
+
+    /// Keep-alive server that answers every request on every connection with
+    /// `response` and counts the connections it accepted — the proof of reuse.
+    /// Returns the origin URL and the counter.
+    fn serve_counted(response: &'static [u8]) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    while read_request(&mut sock).is_some() {
+                        if sock.write_all(response).is_err() {
+                            break;
+                        }
+                    }
+                    crate::test_support::graceful_close(&mut sock);
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/"), accepts)
+    }
+
+    /// Hold the pool caps steady for a reuse test (another test reconfigures
+    /// them), and on drop take back whatever the test left parked so the
+    /// process-wide pool doesn't fill up with this test's dead sockets.
+    struct PoolScope {
+        url: String,
+        _caps: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl PoolScope {
+        fn new(url: &str) -> PoolScope {
+            PoolScope {
+                url: url.to_string(),
+                _caps: crate::pool::CAP_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+            }
+        }
+
+        /// Number of plaintext connections parked for the origin (drains them).
+        fn drain(&self) -> usize {
+            let req = Request::get(&self.url).unwrap();
+            let mut n = 0;
+            while core_pool_checkout_plain(&req).is_some() {
+                n += 1;
+            }
+            n
+        }
+    }
+
+    impl Drop for PoolScope {
+        fn drop(&mut self) {
+            self.drain();
+        }
+    }
+
+    fn accepted(counter: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn read_all(mut reader: BodyReader) -> Vec<u8> {
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn send_reader_reuses_connection_for_content_length_bodies() {
+        let (url, accepts) = serve_counted(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        let pool = PoolScope::new(&url);
+        for _ in 0..2 {
+            let reader = Request::get(&url).unwrap().send_reader().unwrap();
+            assert_eq!(read_all(reader), b"hello");
+        }
+        // A reader that takes exactly the announced length and never asks for
+        // the trailing `Ok(0)` has still read the body to its end.
+        let mut reader = Request::get(&url).unwrap().send_reader().unwrap();
+        let mut exact = [0u8; 5];
+        reader.read_exact(&mut exact).unwrap();
+        assert_eq!(&exact, b"hello");
+        assert_eq!(
+            pool.drain(),
+            1,
+            "connection is back before the reader drops"
+        );
+        drop(reader);
+        assert_eq!(accepted(&accepts), 1, "three requests, one connection");
+    }
+
+    #[test]
+    fn send_reader_reuses_connection_for_chunked_bodies() {
+        let (url, accepts) = serve_counted(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+              5\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n",
+        );
+        let _pool = PoolScope::new(&url);
+        for _ in 0..3 {
+            let reader = Request::get(&url).unwrap().send_reader().unwrap();
+            assert_eq!(read_all(reader), b"hello world");
+        }
+        assert_eq!(accepted(&accepts), 1);
+    }
+
+    #[test]
+    fn send_reader_returns_bodiless_responses_to_the_pool() {
+        // 204 (and HEAD, 304, `Content-Length: 0`) end with their head: the
+        // connection is reusable without a single body read.
+        let (url, accepts) = serve_counted(b"HTTP/1.1 204 No Content\r\n\r\n");
+        let pool = PoolScope::new(&url);
+        let r1 = Request::get(&url).unwrap().send_reader().unwrap();
+        assert_eq!(r1.status(), 204);
+        let r2 = Request::new("HEAD", &url).unwrap().send_reader().unwrap();
+        assert_eq!(read_all(r2), b"");
+        drop(r1);
+        assert_eq!(accepted(&accepts), 1);
+        assert_eq!(pool.drain(), 1);
+
+        let (url, accepts) = serve_counted(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        drop(pool);
+        let _pool = PoolScope::new(&url);
+        for _ in 0..2 {
+            let _unread = Request::get(&url).unwrap().send_reader().unwrap();
+        }
+        assert_eq!(accepted(&accepts), 1);
+    }
+
+    #[test]
+    fn send_streaming_and_send_download_reuse_connections() {
+        let (url, accepts) = serve_counted(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        let _pool = PoolScope::new(&url);
+        for _ in 0..2 {
+            let mut got = Vec::new();
+            let mut status = 0;
+            let resp = Request::get(&url)
+                .unwrap()
+                .send_streaming(
+                    |head| status = head.status,
+                    |chunk| {
+                        got.extend_from_slice(chunk);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!((status, resp.status), (200, 200));
+            assert_eq!(got, b"hello");
+        }
+        for _ in 0..2 {
+            let mut sink = Vec::new();
+            let mut trace = Vec::new();
+            Request::get(&url)
+                .unwrap()
+                .send_download(&mut sink, None, &mut trace)
+                .unwrap();
+            assert_eq!(sink, b"hello");
+            let trace = String::from_utf8_lossy(&trace);
+            assert!(trace.contains("* Reusing existing connection from pool"));
+            assert!(trace.contains("* Connection kept alive (pooled)"));
+        }
+        assert_eq!(accepted(&accepts), 1, "four streamed requests, one dial");
+    }
+
+    #[test]
+    fn send_download_reuses_connection_for_chunked_bodies() {
+        let (url, accepts) = serve_counted(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        );
+        let _pool = PoolScope::new(&url);
+        for _ in 0..2 {
+            let mut sink = Vec::new();
+            Request::get(&url)
+                .unwrap()
+                .send_download(&mut sink, None, &mut io::sink())
+                .unwrap();
+            assert_eq!(sink, b"abc");
+        }
+        assert_eq!(accepted(&accepts), 1);
+    }
+
+    #[test]
+    fn send_reader_and_send_share_one_pool() {
+        let (url, accepts) = serve_counted(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let _pool = PoolScope::new(&url);
+        // buffered -> streamed -> buffered -> streamed (callback) -> buffered.
+        assert_eq!(Request::get(&url).unwrap().send().unwrap().body, b"ok");
+        assert_eq!(
+            read_all(Request::get(&url).unwrap().send_reader().unwrap()),
+            b"ok"
+        );
+        assert_eq!(Request::get(&url).unwrap().send().unwrap().body, b"ok");
+        Request::get(&url)
+            .unwrap()
+            .send_streaming(|_| {}, |_| Ok(()))
+            .unwrap();
+        assert_eq!(Request::get(&url).unwrap().send().unwrap().body, b"ok");
+        assert_eq!(accepted(&accepts), 1);
+    }
+
+    #[test]
+    fn half_read_streamed_body_is_not_pooled() {
+        static BIG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let response = BIG.get_or_init(|| {
+            let mut r = b"HTTP/1.1 200 OK\r\nContent-Length: 200000\r\n\r\n".to_vec();
+            r.resize(r.len() + 200_000, b'x');
+            r
+        });
+        let (url, accepts) = serve_counted(response);
+        let pool = PoolScope::new(&url);
+        let mut reader = Request::get(&url).unwrap().send_reader().unwrap();
+        let mut some = [0u8; 10];
+        reader.read_exact(&mut some).unwrap();
+        drop(reader);
+        assert_eq!(
+            pool.drain(),
+            0,
+            "a body dropped before its end must not pool"
+        );
+        // The next request dials afresh rather than reading the leftover body.
+        let reader = Request::get(&url).unwrap().send_reader().unwrap();
+        assert_eq!(read_all(reader).len(), 200_000);
+        assert_eq!(accepted(&accepts), 2);
+    }
+
+    #[test]
+    fn streamed_connection_close_response_is_not_pooled() {
+        let (url, accepts) =
+            serve_counted(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
+        let pool = PoolScope::new(&url);
+        let reader = Request::get(&url).unwrap().send_reader().unwrap();
+        assert_eq!(read_all(reader), b"hi");
+        assert_eq!(pool.drain(), 0, "Connection: close must not pool");
+        let mut sink = Vec::new();
+        Request::get(&url)
+            .unwrap()
+            .send_download(&mut sink, None, &mut io::sink())
+            .unwrap();
+        assert_eq!(sink, b"hi");
+        assert_eq!(pool.drain(), 0);
+        assert_eq!(accepted(&accepts), 2);
+
+        // HTTP/1.0 without `Connection: keep-alive` closes too.
+        let (url, _) = serve_counted(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+        drop(pool);
+        let pool = PoolScope::new(&url);
+        assert_eq!(
+            read_all(Request::get(&url).unwrap().send_reader().unwrap()),
+            b"hi"
+        );
+        assert_eq!(pool.drain(), 0);
+    }
+
+    #[test]
+    fn close_delimited_streamed_body_is_not_pooled() {
+        // No framing: the body runs to the connection close, so there is no
+        // connection left to give back.
+        let port = serve_n(1, b"HTTP/1.1 200 OK\r\n\r\nuntil close".to_vec());
+        let url = format!("http://127.0.0.1:{port}/");
+        let pool = PoolScope::new(&url);
+        let reader = Request::get(&url).unwrap().send_reader().unwrap();
+        assert_eq!(read_all(reader), b"until close");
+        assert_eq!(pool.drain(), 0);
+    }
+
+    #[test]
+    fn stale_pooled_connection_is_retried_by_streamed_requests() {
+        // Each connection answers exactly one request, then closes while idle —
+        // although the response promised keep-alive. Every later request finds
+        // a dead pooled socket and must transparently redial.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { continue };
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if read_request(&mut sock).is_some() {
+                    let _ = sock.write_all(
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{n}").as_bytes(),
+                    );
+                }
+                crate::test_support::graceful_close(&mut sock);
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let _pool = PoolScope::new(&url);
+        assert_eq!(
+            read_all(Request::get(&url).unwrap().send_reader().unwrap()),
+            b"1"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        // A non-idempotent request is retried too: nothing of a response had
+        // arrived on the stale socket (the rule `send` applies).
+        let reader = Request::new("POST", &url)
+            .unwrap()
+            .body(b"x=1".to_vec())
+            .send_reader()
+            .unwrap();
+        assert_eq!(read_all(reader), b"2");
+        std::thread::sleep(Duration::from_millis(100));
+        let mut sink = Vec::new();
+        let mut trace = Vec::new();
+        Request::get(&url)
+            .unwrap()
+            .send_download(&mut sink, None, &mut trace)
+            .unwrap();
+        assert_eq!(sink, b"3");
+        assert!(String::from_utf8_lossy(&trace).contains("* Pooled connection unusable"));
+        assert_eq!(accepted(&accepts), 3);
+    }
+
+    #[test]
+    fn streamed_post_is_not_replayed_once_a_response_started() {
+        // The pooled socket answers the POST's head, then dies mid-body: the
+        // request was delivered, so the failure surfaces in the body read and
+        // nothing is re-sent.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let posts = Arc::new(AtomicUsize::new(0));
+        let seen = posts.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { continue };
+                while let Some(head) = read_request(&mut sock) {
+                    if head.starts_with("POST") {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+                        break; // die mid-body
+                    }
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+                crate::test_support::graceful_close(&mut sock);
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/pay");
+        let pool = PoolScope::new(&url);
+        assert_eq!(
+            read_all(Request::get(&url).unwrap().send_reader().unwrap()),
+            b"ok"
+        );
+        let mut reader = Request::new("POST", &url)
+            .unwrap()
+            .body(b"amount=1".to_vec())
+            .send_reader()
+            .unwrap();
+        let err = reader.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        // The error is sticky and the broken connection is gone for good.
+        assert!(reader.read(&mut [0u8; 8]).is_err());
+        drop(reader);
+        assert_eq!(pool.drain(), 0);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "POST must not be replayed");
+    }
+
+    #[test]
+    fn streamed_read_timeout_can_be_retried() {
+        // A read timeout mid-body is the caller's to handle: the exchange is
+        // intact, a later read picks the body up, and the connection still
+        // returns to the pool at its end.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            read_request(&mut sock).unwrap();
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc");
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = sock.write_all(b"def");
+            let _ = read_request(&mut sock);
+            crate::test_support::graceful_close(&mut sock);
+        });
+        let url = format!("http://127.0.0.1:{port}/");
+        let pool = PoolScope::new(&url);
+        let mut reader = Request::get(&url)
+            .unwrap()
+            .read_timeout(Some(Duration::from_millis(100)))
+            .send_reader()
+            .unwrap();
+        let mut out = Vec::new();
+        let mut timeouts = 0;
+        let mut buf = [0u8; 16];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    timeouts += 1;
+                    assert!(timeouts < 50, "body never completed");
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(out, b"abcdef");
+        assert!(
+            timeouts > 0,
+            "the stalled body should have timed a read out"
+        );
+        assert_eq!(pool.drain(), 1);
+    }
+
+    #[test]
+    fn send_reader_pools_the_redirect_hop() {
+        // The 302's body is drained to its end, so the connection is back in
+        // the pool before the follow-up request to the same origin goes out.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = accepts.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut sock) = conn else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                while let Some(head) = read_request(&mut sock) {
+                    let _ = if head.starts_with("GET /start") {
+                        sock.write_all(
+                            b"HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 4\r\n\r\nmove",
+                        )
+                    } else {
+                        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+                    };
+                }
+                crate::test_support::graceful_close(&mut sock);
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/start");
+        let _pool = PoolScope::new(&url);
+        let reader = Request::get(&url)
+            .unwrap()
+            .follow_redirects(true)
+            .send_reader()
+            .unwrap();
+        assert_eq!(read_all(reader), b"done");
+        let mut sink = Vec::new();
+        Request::get(&url)
+            .unwrap()
+            .follow_redirects(true)
+            .send_download(&mut sink, None, &mut io::sink())
+            .unwrap();
+        assert_eq!(sink, b"done");
+        assert_eq!(accepted(&accepts), 1, "four exchanges, one connection");
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    #[test]
+    fn streamed_https_body_parks_and_resumes_the_tls_session() {
+        // The test server's certificate is self-signed, so the request runs with
+        // verification off — pool-*ineligible* through the public gate (as in
+        // `p2_core_tls_reuses_pooled_session`). Drive the streamed exchange with
+        // `may_pool` forced on and take the parked session straight from the
+        // pool: streamed -> buffered -> streamed on ONE TLS session (the server
+        // drops its listener after the first accept).
+        let port = serve_https_keepalive(
+            3,
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+        );
+        let req = Request::get(&format!("https://127.0.0.1:{port}/"))
+            .unwrap()
+            .verify_tls(false);
+        let key = pool_key_for(&req);
+        let _caps = crate::pool::CAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let parked = || {
+            crate::pool::core_tls()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .checkout(&key)
+        };
+        let request = |req: &Request| {
+            let mut bytes = Vec::new();
+            write_request(&mut bytes, req, false, &mut io::sink()).unwrap();
+            bytes
+        };
+
+        // Leg 1 (streamed): fresh handshake; the session parks at the end of
+        // the body, not before.
+        let (mut tcp, _g, _) = tcp_connect_cancellable(&req, &mut io::sink()).unwrap();
+        let engine = core_tls_handshake(&mut tcp, &req, &mut io::sink()).unwrap();
+        let (head, mut body, tls) = start_h1_stream(
+            tcp,
+            H1Transport::Tls(Box::new(engine)),
+            &req,
+            request(&req),
+            true,
+            None,
+            &mut io::sink(),
+        )
+        .unwrap();
+        assert_eq!(head.status, 200);
+        assert!(tls.is_some_and(|t| !t.peer_certificates.is_empty()));
+        let mut out = Vec::new();
+        body.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hi");
+        assert!(body.pooled);
+        let (tcp, engine) = parked().expect("TLS session parked at the end of the body");
+
+        // Leg 2 (buffered `send` core) resumes it and parks it again.
+        let r2 = run_https_core(
+            tcp,
+            &req,
+            Some(engine),
+            true,
+            None,
+            &mut false,
+            &mut io::sink(),
+        )
+        .unwrap();
+        assert_eq!(r2.body, b"hi");
+        let (tcp, engine) = parked().expect("TLS session parked by the buffered path");
+
+        // Leg 3 (streamed) resumes what the buffered path parked.
+        let (_, body, _) = start_h1_stream(
+            tcp,
+            H1Transport::Tls(Box::new(engine)),
+            &req,
+            request(&req),
+            true,
+            None,
+            &mut io::sink(),
+        )
+        .unwrap();
+        assert_eq!(read_all_stream(body), b"hi");
+        // Take the session back out so it doesn't linger in the global pool.
+        assert!(parked().is_some());
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    fn read_all_stream(mut body: H1Stream) -> Vec<u8> {
+        let mut out = Vec::new();
+        body.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    #[test]
+    fn streamed_https_enforces_trust_policy_before_the_request() {
+        // A pin mismatch must fail the streamed path closed — and before the
+        // request (which may carry credentials) is written.
+        let port = serve_https_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+        );
+        let pin = pin_to_sha256_spec(&[0u8; 32]);
+        let err = Request::get(&format!("https://127.0.0.1:{port}/"))
+            .unwrap()
+            .verify_tls(false)
+            .pinned_pubkey(&pin)
+            .http11_only()
+            .send_reader();
+        assert!(err.is_err(), "a pin mismatch must fail the streamed path");
+
+        // With verification off and no pin, the streamed https path works end
+        // to end over the sans-IO TLS core (and is not pooled: `-k`).
+        let port = serve_https_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+        );
+        let reader = Request::get(&format!("https://127.0.0.1:{port}/"))
+            .unwrap()
+            .verify_tls(false)
+            .http11_only()
+            .send_reader()
+            .unwrap();
+        assert_eq!(read_all(reader), b"hi");
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    #[test]
+    fn streamed_close_delimited_https_body_requires_close_notify() {
+        // TLS-1 on the streamed path: a close-delimited body is complete only
+        // if the close was authenticated.
+        for (close_notify, ok) in [(false, false), (true, true)] {
+            let port = serve_https_close_delimited(close_notify);
+            let mut reader = Request::get(&format!("https://127.0.0.1:{port}/"))
+                .unwrap()
+                .verify_tls(false)
+                .http11_only()
+                .send_reader()
+                .unwrap();
+            let mut out = Vec::new();
+            let r = reader.read_to_end(&mut out);
+            assert_eq!(r.is_ok(), ok, "close_notify={close_notify}: {r:?}");
+        }
     }
 
     #[test]

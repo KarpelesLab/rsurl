@@ -74,81 +74,120 @@ where
     F: FnMut(M::Event) -> Result<()>,
     O: FnMut(&M),
 {
-    let mut scratch = [0u8; 16 * 1024];
-    let mut out = Vec::new();
-    // Input the machine has not consumed yet, re-offered with the next read.
-    let mut pending: Vec<u8> = Vec::new();
-    let mut eof_seen = false;
+    let mut pump = Pump::new();
+    while let Some(ev) = pump.next_event(machine, io, &mut on_tick)? {
+        on_event(ev)?;
+    }
+    Ok(())
+}
 
-    loop {
-        // 1. Flush everything the machine wants to send, in one write.
-        out.clear();
-        while machine.poll_transmit(&mut out) {}
-        if !out.is_empty() {
-            io.write_all(&out).map_err(Error::Io)?;
-            io.flush().map_err(Error::Io)?;
+/// The blocking driver loop in *pull* form: each [`next_event`](Pump::next_event)
+/// call pumps the machine over the stream only until it has one more event to
+/// hand back. [`drive_streaming_observed`] is this loop run to completion; a
+/// caller that must return to its own caller between events (a `Read` over a
+/// streamed response body) holds a `Pump` next to its machine and socket and
+/// steps it on demand. The pump owns the driver state that has to survive
+/// between steps: wire bytes read but not yet accepted by the machine, and
+/// whether the transport has reported EOF.
+pub(crate) struct Pump {
+    scratch: Box<[u8]>,
+    out: Vec<u8>,
+    pending: Vec<u8>,
+    eof_seen: bool,
+}
+
+impl Pump {
+    pub(crate) fn new() -> Pump {
+        Pump {
+            scratch: vec![0u8; 16 * 1024].into_boxed_slice(),
+            out: Vec::new(),
+            pending: Vec::new(),
+            eof_seen: false,
         }
+    }
 
-        // 2. Relay every event produced so far to the caller.
-        while let Some(ev) = machine.poll_event() {
-            on_event(ev)?;
-        }
-
-        // 3. Done?
-        if machine.is_finished() {
-            return Ok(());
-        }
-
-        // A machine that already saw EOF but still isn't finished would spin on
-        // repeated 0-byte reads; treat that as a premature close.
-        if eof_seen {
-            return Err(Error::UnexpectedEof);
-        }
-
-        // 4. Bound the read by the machine's next timer, if it has one. Only a
-        // read bounded this way may time out into `handle_timeout`; otherwise a
-        // timeout is the caller's own idle read timeout and must surface.
-        let timer_armed = if let Some(deadline) = machine.next_timeout() {
-            let now = Instant::now();
-            if now >= deadline {
-                machine.handle_timeout(now);
-                continue;
+    /// Pump `machine` over `io` until it yields its next event, returning
+    /// `Ok(None)` once the machine is finished. `on_tick(machine)` runs after
+    /// each batch of wire bytes is processed (see [`drive_streaming_observed`]).
+    ///
+    /// Returns [`Error::UnexpectedEof`] if the transport closed while the
+    /// machine still expects bytes. A read timeout (with no machine timer
+    /// armed) surfaces as an [`ErrorKind::TimedOut`] I/O error and leaves the
+    /// pump consistent: the call may be repeated to keep waiting.
+    pub(crate) fn next_event<M, S, O>(
+        &mut self,
+        machine: &mut M,
+        io: &mut S,
+        mut on_tick: O,
+    ) -> Result<Option<M::Event>>
+    where
+        M: Machine,
+        S: NetStream + ?Sized,
+        O: FnMut(&M),
+    {
+        loop {
+            // 1. Flush everything the machine wants to send.
+            self.out.clear();
+            while machine.poll_transmit(&mut self.out) {}
+            if !self.out.is_empty() {
+                io.write_all(&self.out).map_err(Error::Io)?;
+                io.flush().map_err(Error::Io)?;
             }
-            io.set_read_timeout(Some(deadline - now))
-                .map_err(Error::Io)?;
-            true
-        } else {
-            false
-        };
 
-        // 5. Read more wire bytes.
-        match io.read(&mut scratch) {
-            Ok(0) => {
-                eof_seen = true;
-                machine.handle_eof()?;
+            // 2. Hand back the next event the machine has ready.
+            if let Some(ev) = machine.poll_event() {
+                return Ok(Some(ev));
             }
-            Ok(n) => {
-                pending.extend_from_slice(&scratch[..n]);
-                crate::io::asyncio::feed(machine, &mut pending)?;
+
+            if machine.is_finished() {
+                return Ok(None);
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
-                if !timer_armed {
-                    // The caller's read timeout elapsed (unix reports it as
-                    // `WouldBlock`); normalise so it maps to curl's exit 28.
-                    return Err(Error::Io(std::io::Error::new(
-                        ErrorKind::TimedOut,
-                        "read timed out",
-                    )));
+
+            if self.eof_seen {
+                // The transport already closed and the machine still isn't done.
+                return Err(Error::UnexpectedEof);
+            }
+
+            // 3. Bound the next read by the machine's timer, if any.
+            let timer_armed = if let Some(deadline) = machine.next_timeout() {
+                let now = Instant::now();
+                if now >= deadline {
+                    machine.handle_timeout(now);
+                    continue;
                 }
-                // The read deadline (a machine timer) elapsed.
-                machine.handle_timeout(Instant::now());
-            }
-            Err(e) => return Err(Error::Io(e)),
-        }
+                io.set_read_timeout(Some(deadline - now))
+                    .map_err(Error::Io)?;
+                true
+            } else {
+                false
+            };
 
-        // 6. Let the caller observe post-input machine state (e.g. the TLS
-        // handshake completing) so it can time transitions like `appconnect`.
-        on_tick(machine);
+            // 4. Read more wire bytes and feed them in.
+            match io.read(&mut self.scratch) {
+                Ok(0) => {
+                    self.eof_seen = true;
+                    machine.handle_eof()?;
+                }
+                Ok(n) => {
+                    self.pending.extend_from_slice(&self.scratch[..n]);
+                    crate::io::asyncio::feed(machine, &mut self.pending)?;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                    if !timer_armed {
+                        // No machine timer was armed, so this is the caller's own
+                        // socket read timeout — a genuine I/O timeout, not ours.
+                        return Err(Error::Io(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "read timed out",
+                        )));
+                    }
+                    machine.handle_timeout(Instant::now());
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+
+            on_tick(machine);
+        }
     }
 }
 
