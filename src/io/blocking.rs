@@ -18,9 +18,9 @@ use crate::net::NetStream;
 /// application events it produced, in order.
 ///
 /// A convenience wrapper over [`drive_streaming`] that collects events into a
-/// `Vec`. The production HTTP path streams events instead (see
-/// [`drive_streaming_observed`], used by `http::drive_collect`), so this is only
-/// used by the driver's own tests.
+/// `Vec`. The production HTTP path streams events instead (`http::drive_collect`
+/// for a buffered response, a [`Pump`] held by the caller for a streamed one),
+/// so this is only used by the driver's own tests.
 ///
 /// Returns [`Error::UnexpectedEof`] if the transport closes while the machine
 /// still expects bytes (its [`handle_eof`](Machine::handle_eof) rejects), and
@@ -39,43 +39,20 @@ where
     Ok(events)
 }
 
-/// Like [`drive_streaming_observed`] without the per-tick observer: relay each
-/// event to `on_event` as it is produced. A machine in streaming mode emits its
-/// head and body chunks incrementally, and `on_event` (e.g. writing a body chunk
-/// to a sink) runs during the transfer rather than after it. An `on_event` error
-/// aborts the drive and propagates. The HTTP path needs the observer variant (to
-/// time `appconnect`), so this thinner wrapper is exercised by tests.
-#[cfg(test)]
-pub(crate) fn drive_streaming<M, S, F>(machine: &mut M, io: &mut S, on_event: F) -> Result<()>
-where
-    M: Machine,
-    S: NetStream + ?Sized,
-    F: FnMut(M::Event) -> Result<()>,
-{
-    drive_streaming_observed(machine, io, on_event, |_| {})
-}
-
 /// Drive `machine` to completion over the blocking stream `io`, relaying each
-/// event to `on_event` and calling `on_tick(machine)` once per driver iteration
-/// (after wire bytes are processed). The tick lets a frontend observe machine
-/// state transitions that aren't surfaced as events — notably the TLS handshake
-/// completing ([`Machine::handshake_done`]) so it can time `appconnect`.
-/// `on_tick` must not perform I/O; it only reads machine state. This is the
-/// entry the synchronous HTTP path uses.
-pub(crate) fn drive_streaming_observed<M, S, F, O>(
-    machine: &mut M,
-    io: &mut S,
-    mut on_event: F,
-    mut on_tick: O,
-) -> Result<()>
+/// event to `on_event` as it is produced. With a streaming machine this
+/// delivers a response head and body chunks incrementally, and `on_event` runs
+/// during the transfer rather than after it. An `on_event` error aborts the
+/// drive and propagates. This is the entry the buffered synchronous HTTP path
+/// uses.
+pub(crate) fn drive_streaming<M, S, F>(machine: &mut M, io: &mut S, mut on_event: F) -> Result<()>
 where
     M: Machine,
     S: NetStream + ?Sized,
     F: FnMut(M::Event) -> Result<()>,
-    O: FnMut(&M),
 {
     let mut pump = Pump::new();
-    while let Some(ev) = pump.next_event(machine, io, &mut on_tick)? {
+    while let Some(ev) = pump.next_event(machine, io)? {
         on_event(ev)?;
     }
     Ok(())
@@ -83,7 +60,7 @@ where
 
 /// The blocking driver loop in *pull* form: each [`next_event`](Pump::next_event)
 /// call pumps the machine over the stream only until it has one more event to
-/// hand back. [`drive_streaming_observed`] is this loop run to completion; a
+/// hand back. [`drive_streaming`] is this loop run to completion; a
 /// caller that must return to its own caller between events (a `Read` over a
 /// streamed response body) holds a `Pump` next to its machine and socket and
 /// steps it on demand. The pump owns the driver state that has to survive
@@ -107,23 +84,20 @@ impl Pump {
     }
 
     /// Pump `machine` over `io` until it yields its next event, returning
-    /// `Ok(None)` once the machine is finished. `on_tick(machine)` runs after
-    /// each batch of wire bytes is processed (see [`drive_streaming_observed`]).
+    /// `Ok(None)` once the machine is finished.
     ///
     /// Returns [`Error::UnexpectedEof`] if the transport closed while the
     /// machine still expects bytes. A read timeout (with no machine timer
     /// armed) surfaces as an [`ErrorKind::TimedOut`] I/O error and leaves the
     /// pump consistent: the call may be repeated to keep waiting.
-    pub(crate) fn next_event<M, S, O>(
+    pub(crate) fn next_event<M, S>(
         &mut self,
         machine: &mut M,
         io: &mut S,
-        mut on_tick: O,
     ) -> Result<Option<M::Event>>
     where
         M: Machine,
         S: NetStream + ?Sized,
-        O: FnMut(&M),
     {
         loop {
             // 1. Flush everything the machine wants to send.
@@ -185,8 +159,6 @@ impl Pump {
                 }
                 Err(e) => return Err(Error::Io(e)),
             }
-
-            on_tick(machine);
         }
     }
 }

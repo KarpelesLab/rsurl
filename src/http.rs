@@ -2094,8 +2094,8 @@ impl H1Stream {
             return Ok(None);
         };
         match machine {
-            H1Machine::Plain(m) => self.pump.next_event(&mut **m, tcp, |_| {}),
-            H1Machine::Tls(m) => self.pump.next_event(&mut **m, tcp, |_| {}),
+            H1Machine::Plain(m) => self.pump.next_event(&mut **m, tcp),
+            H1Machine::Tls(m) => self.pump.next_event(&mut **m, tcp),
         }
     }
 
@@ -2641,8 +2641,6 @@ fn send_plain_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response>
 /// the legacy [`read_response_timed`]/[`send_https_fresh`] timing.
 #[derive(Default)]
 struct CoreTiming {
-    /// Time to the TLS handshake completing (`appconnect`); `None` for plaintext.
-    appconnect: Option<Duration>,
     /// Time to the first response byte / head (`starttransfer`).
     starttransfer: Option<Duration>,
 }
@@ -2660,9 +2658,8 @@ fn trace_response_head(trace: &mut dyn Write, head: &ResponseHead) {
 
 /// Drive a streaming sans-IO HTTP/1.1 exchange `machine` over `io` to
 /// completion, returning the response head, assembled body, and—when `start` is
-/// `Some`—the captured [`CoreTiming`]. `starttransfer` is stamped at head
-/// arrival; `appconnect` is stamped (only when `track_appconnect`) the first
-/// driver tick at which the transport handshake reports complete. The response
+/// `Some`—the captured [`CoreTiming`] (`starttransfer`, stamped at head
+/// arrival). The response
 /// head is echoed to `trace` (`< ` lines) as soon as it parses, matching the
 /// legacy `-v` output. Shared by the plaintext and TLS core paths; both produce
 /// a [`Http1Event`] stream. `started` is set once the response head has
@@ -2672,7 +2669,6 @@ fn drive_collect<M, S>(
     machine: &mut M,
     io: &mut S,
     start: Option<std::time::Instant>,
-    track_appconnect: bool,
     started: &mut bool,
     trace: &mut dyn Write,
 ) -> Result<(ResponseHead, Vec<u8>, CoreTiming)>
@@ -2683,31 +2679,22 @@ where
     let mut head: Option<ResponseHead> = None;
     let mut body = Vec::new();
     let mut timing = CoreTiming::default();
-    crate::io::blocking::drive_streaming_observed(
-        machine,
-        io,
-        |ev| {
-            match ev {
-                Http1Event::Head(h) => {
-                    *started = true;
-                    // First byte of the response head: time-to-first-byte.
-                    timing.starttransfer = start.map(|s| s.elapsed());
-                    trace_response_head(trace, &h);
-                    head = Some(h);
-                }
-                Http1Event::Body(chunk) => body.extend_from_slice(&chunk),
-                Http1Event::End => {}
-                // Streaming mode never emits the buffered one-shot Response.
-                Http1Event::Response { .. } => {}
+    crate::io::blocking::drive_streaming(machine, io, |ev| {
+        match ev {
+            Http1Event::Head(h) => {
+                *started = true;
+                // First byte of the response head: time-to-first-byte.
+                timing.starttransfer = start.map(|s| s.elapsed());
+                trace_response_head(trace, &h);
+                head = Some(h);
             }
-            Ok(())
-        },
-        |m| {
-            if track_appconnect && timing.appconnect.is_none() && m.handshake_done() {
-                timing.appconnect = start.map(|s| s.elapsed());
-            }
-        },
-    )?;
+            Http1Event::Body(chunk) => body.extend_from_slice(&chunk),
+            Http1Event::End => {}
+            // Streaming mode never emits the buffered one-shot Response.
+            Http1Event::Response { .. } => {}
+        }
+        Ok(())
+    })?;
     let head = head.ok_or(Error::UnexpectedEof)?;
     Ok((head, body, timing))
 }
@@ -2734,7 +2721,7 @@ fn run_plain_core(
     let mut exchange = ClientExchange::new_streaming(&method, request_bytes);
     let start = timing.map(|(s, _, _)| s);
     let (head, body, core_timing) =
-        drive_collect(&mut exchange, &mut stream, start, false, started, trace)?;
+        drive_collect(&mut exchange, &mut stream, start, started, trace)?;
 
     let wire_len = body.len();
     let _ = writeln!(trace, "* Received {wire_len} body bytes");
@@ -2780,9 +2767,9 @@ fn run_plain_core(
 ///
 /// This is the live direct `https://` HTTP/1.1 path as of cutover P3
 /// ([`send_https`] routes here); a proxied `CONNECT` tunnel still uses the legacy
-/// [`send_https_fresh`]. The driver captures `appconnect` (handshake complete,
-/// via [`Machine::handshake_done`](crate::io::Machine::handshake_done)) and
-/// `starttransfer` for timing parity.
+/// [`send_https_fresh`]. A fresh connection is handshaken — and its peer checked
+/// against the trust policy — by [`core_tls_handshake`] before the request is
+/// written; `appconnect` and `starttransfer` are captured for timing parity.
 ///
 /// When the request's TLS posture is pool-eligible ([`tls_pool_eligible`]) a
 /// warm session is checked out of the core TLS pool ([`crate::pool::core_tls`])
@@ -2869,8 +2856,8 @@ fn verify_core_peer_certificates(
 /// `(socket, engine)` pair is parked in the core TLS pool — the caller is
 /// responsible for only setting `may_pool` when the request is pool-eligible
 /// ([`tls_pool_eligible`]). `timing` carries `(start, namelookup, connect)` for a
-/// fresh dial; `None` when reusing a pooled socket. On a fresh dial the driver
-/// also captures `appconnect` (TLS handshake complete) and `starttransfer`.
+/// fresh dial; `None` when reusing a pooled socket. A fresh dial also records
+/// `appconnect` (TLS handshake complete) and `starttransfer`.
 #[cfg(any(feature = "rustls-tls", feature = "purecrypto-tls"))]
 fn run_https_core(
     mut tcp: TcpStream,
@@ -2881,29 +2868,29 @@ fn run_https_core(
     started: &mut bool,
     trace: &mut dyn Write,
 ) -> Result<Response> {
-    let mut request_bytes = Vec::new();
-    write_request(&mut request_bytes, req, false, trace)?;
-
-    // Resume a warm session, or build + handshake a fresh engine. Only a fresh
-    // handshake has an `appconnect` to time and a post-handshake trust policy to
-    // enforce (a pooled session was already verified — and is only pooled when
-    // pin/callback-free, see `tls_pool_eligible`).
-    let fresh_handshake = engine_in.is_none();
-    let (engine, pins) = match engine_in {
-        Some(e) => (e, Vec::new()),
+    // Resume a warm session, or handshake a fresh engine. Only a fresh
+    // handshake has an `appconnect` to time and a post-handshake trust policy
+    // (public-key pinning + caller verify callback + SAN-required hostname
+    // check) to enforce — `core_tls_handshake` applies it before the request
+    // below is written, so a peer that fails it never sees the request. A
+    // pooled session was already verified, and is only pooled when
+    // pin/callback-free (see `tls_pool_eligible`).
+    let start = timing.map(|(s, _, _)| s);
+    let mut appconnect = None;
+    let engine = match engine_in {
+        Some(e) => e,
         None => {
-            let mut opts = tls_opts_from(req, &[])?;
-            let pins = opts.pinned_spki_sha256.clone();
-            let engine = crate::tls::build_client_engine(&req.url.host, &mut opts)?;
-            (engine, pins)
+            let engine = core_tls_handshake(&mut tcp, req, trace)?;
+            appconnect = start.map(|s| s.elapsed());
+            engine
         }
     };
+    let mut request_bytes = Vec::new();
+    write_request(&mut request_bytes, req, false, trace)?;
     let method = effective_method(req);
     let exchange = ClientExchange::new_streaming(&method, request_bytes);
     let mut tls = crate::proto::tls::TlsClient::new(engine, exchange);
-    let start = timing.map(|(s, _, _)| s);
-    let (head, body, core_timing) =
-        drive_collect(&mut tls, &mut tcp, start, fresh_handshake, started, trace)?;
+    let (head, body, core_timing) = drive_collect(&mut tls, &mut tcp, start, started, trace)?;
     let params = tls.tls_params();
     // TLS-1 (as in the legacy `read_body`): a body framed by the connection
     // close is only complete if that close was authenticated with
@@ -2913,15 +2900,6 @@ fn run_https_core(
         return Err(Error::UnexpectedEof);
     }
     let engine = tls.into_engine();
-
-    // Post-handshake trust policy, replicating the legacy `connect_over_tls`:
-    // public-key pinning + caller verify callback + SAN-required hostname check.
-    // The engine already verified the chain against the roots during the
-    // handshake (unless `-k`, or a callback that owns verification); this adds
-    // the checks that need the peer chain. Only on a fresh handshake.
-    if fresh_handshake {
-        verify_core_peer_certificates(&params.peer_certificates, req, &pins)?;
-    }
 
     let wire_len = body.len();
     let _ = writeln!(trace, "* Received {wire_len} body bytes");
@@ -2944,10 +2922,10 @@ fn run_https_core(
     if let Some((_, namelookup, connect)) = timing {
         resp.timing.namelookup = namelookup;
         resp.timing.connect = Some(connect);
-        resp.timing.appconnect = core_timing.appconnect;
+        resp.timing.appconnect = appconnect;
         // The request goes out right after the TLS handshake, so pretransfer is
         // appconnect (fresh) — or, on a reused session, the connect mark.
-        resp.timing.pretransfer = core_timing.appconnect.or(Some(connect));
+        resp.timing.pretransfer = appconnect.or(Some(connect));
         resp.timing.starttransfer = core_timing.starttransfer;
     }
 
@@ -6985,6 +6963,64 @@ mod tests {
             .send_reader()
             .unwrap();
         assert_eq!(read_all(reader), b"hi");
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    #[test]
+    fn tls_trust_policy_failure_sends_no_request() {
+        // The pin / verify-callback verdict is only known after the handshake.
+        // A peer that fails it must never be sent the request — it may carry
+        // credentials — on the buffered or the streamed path.
+        use rustls::ServerConnection;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let serve = || {
+            let got_request = Arc::new(AtomicBool::new(false));
+            let flag = got_request.clone();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let done = std::thread::spawn(move || {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let cfg = crate::proto::tls::rustls_tests::server_config();
+                let mut server = ServerConnection::new(cfg).unwrap();
+                {
+                    let mut tls = rustls::Stream::new(&mut server, &mut sock);
+                    let mut byte = [0u8; 1];
+                    if tls.read(&mut byte).map(|n| n == 1).unwrap_or(false) {
+                        flag.store(true, Ordering::SeqCst);
+                        let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                }
+                crate::test_support::graceful_close(&mut sock);
+            });
+            (port, got_request, done)
+        };
+        let pin = pin_to_sha256_spec(&[0u8; 32]);
+        let request = |port: u16| {
+            Request::get(&format!("https://127.0.0.1:{port}/"))
+                .unwrap()
+                .header("Authorization", "Bearer secret")
+                .verify_tls(false)
+                .pinned_pubkey(&pin)
+                .http11_only()
+        };
+
+        let (port, got_request, done) = serve();
+        assert!(request(port).send().is_err());
+        done.join().unwrap();
+        assert!(
+            !got_request.load(Ordering::SeqCst),
+            "send leaked the request"
+        );
+
+        let (port, got_request, done) = serve();
+        assert!(request(port).send_reader().is_err());
+        done.join().unwrap();
+        assert!(
+            !got_request.load(Ordering::SeqCst),
+            "send_reader leaked the request"
+        );
     }
 
     #[cfg(feature = "rustls-tls")]
