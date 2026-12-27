@@ -3345,36 +3345,277 @@ impl PoolKey {
 // pool; see [`crate::pool::configure`] and `crate::pool::{per_key_cap,
 // global_cap}`.
 
-/// The pool: every shared connection that new requests may still be put on.
-/// The lock is held only for the brief map updates, never across I/O or while
+/// The pool: every shared connection that new requests may still be put on,
+/// and the dials under way that will add to them. The lock is held only for
+/// the brief map updates, never across I/O (a dial least of all) or while
 /// taking a connection's own lock.
 struct SharedPool {
-    entries: Mutex<HashMap<PoolKey, Vec<Arc<ConnHandle>>>>,
+    inner: Mutex<PoolInner>,
 }
 
 type PoolMap = HashMap<PoolKey, Vec<Arc<ConnHandle>>>;
 
+struct PoolInner {
+    conns: PoolMap,
+    /// The dial in progress for a key, if any: requests for that key wait for
+    /// it instead of dialing a connection each (see [`SharedPool::dial_turn`]).
+    dialing: HashMap<PoolKey, Arc<Dial>>,
+}
+
+impl PoolInner {
+    /// Whether one more connection for `key` fits under both caps.
+    fn has_room(&self, key: &PoolKey) -> bool {
+        let total: usize = self.conns.values().map(Vec::len).sum();
+        total < crate::pool::global_cap()
+            && self.conns.get(key).map_or(0, Vec::len) < crate::pool::per_key_cap()
+    }
+
+    /// Add `conn` under `key` if both caps allow. The caller completes the
+    /// insertion with [`SharedPool::adopt`] once the lock is released.
+    fn push(&mut self, key: &PoolKey, conn: &Arc<ConnHandle>) -> bool {
+        if !self.has_room(key) {
+            return false;
+        }
+        self.conns
+            .entry(key.clone())
+            .or_default()
+            .push(Arc::clone(conn));
+        true
+    }
+}
+
+/// A dial in progress that other requests for the same key are waiting on.
+struct Dial {
+    /// `None` while the dial is under way.
+    outcome: Mutex<Option<DialOutcome>>,
+    /// Signalled (`notify_all`) when `outcome` is set, and when a waiter's
+    /// request is cancelled.
+    cv: Condvar,
+}
+
+/// How a dial that others waited on ended, as far as they are concerned.
+enum DialOutcome {
+    /// Look in the pool again: the connection is there — or the dial came to
+    /// nothing in a way that says nothing about the next one, and one of the
+    /// waiters takes the next turn.
+    Settled,
+    /// The origin cannot be had this way (refused, TLS failure, no `h2` in
+    /// ALPN, ...): every waiter fails with a copy of this, as it would have
+    /// had it dialed itself.
+    Failed(Error),
+}
+
+impl Dial {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<DialOutcome>> {
+        self.outcome.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait for the dial to end, no longer than until `until`, and not past
+    /// the cancellation of `cancel`.
+    fn wait(
+        self: &Arc<Self>,
+        cancel: Option<&crate::cancel::CancelToken>,
+        until: Option<Instant>,
+    ) -> Result<()> {
+        // Registered, and dropped again, with the dial's lock not held: the
+        // hook takes it. Taking it is what keeps a `cancel()` from slipping
+        // in between the check below and the wait.
+        let _hook = cancel.map(|token| {
+            let weak = Arc::downgrade(self);
+            token.register(Box::new(move || {
+                if let Some(dial) = weak.upgrade() {
+                    drop(dial.lock());
+                    dial.cv.notify_all();
+                }
+            }))
+        });
+        let mut outcome = self.lock();
+        loop {
+            match &*outcome {
+                Some(DialOutcome::Settled) => return Ok(()),
+                Some(DialOutcome::Failed(e)) => return Err(clone_error(e)),
+                None => {}
+            }
+            if cancel.is_some_and(|t| t.is_cancelled()) {
+                return Err(Error::Cancelled);
+            }
+            outcome = match until {
+                Some(t) => {
+                    let now = Instant::now();
+                    if now >= t {
+                        return Err(Error::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "http2: timed out waiting for a connection",
+                        )));
+                    }
+                    self.cv
+                        .wait_timeout(outcome, t - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                }
+                None => self.cv.wait(outcome).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+}
+
+/// The right, and the duty, to dial the one connection other requests for
+/// `key` are waiting for. Ends with [`pooled`](Self::pooled) or
+/// [`failed`](Self::failed); dropped without either (the dialer panicked, or
+/// could not use what it dialed) the waiters are let go to try for themselves.
+struct DialTurn {
+    pool: Arc<SharedPool>,
+    key: PoolKey,
+    dial: Arc<Dial>,
+    settled: bool,
+}
+
+impl DialTurn {
+    /// The dial succeeded: pool `conn` and let the waiters at it. Returns
+    /// whether it was pooled.
+    fn pooled(mut self, conn: &Arc<ConnHandle>) -> bool {
+        self.settle(Some(conn), DialOutcome::Settled)
+    }
+
+    /// The dial failed with `err`.
+    fn failed(mut self, err: &Error) {
+        // Cancellation and timeouts belong to the request that dialed: a
+        // waiter with more patience, or no cancelled token, gets its own try.
+        let own = match err {
+            Error::Cancelled => true,
+            Error::Io(e) => matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ),
+            _ => false,
+        };
+        let outcome = if own {
+            DialOutcome::Settled
+        } else {
+            DialOutcome::Failed(clone_error(err))
+        };
+        self.settle(None, outcome);
+    }
+
+    fn settle(&mut self, conn: Option<&Arc<ConnHandle>>, outcome: DialOutcome) -> bool {
+        self.settled = true;
+        // One critical section ends the dial and pools its connection, so a
+        // request sees either the dial in progress or the connection — never
+        // neither, which would have it dial a second one.
+        let pooled = {
+            let mut inner = self.pool.lock();
+            if inner
+                .dialing
+                .get(&self.key)
+                .is_some_and(|d| Arc::ptr_eq(d, &self.dial))
+            {
+                inner.dialing.remove(&self.key);
+            }
+            conn.is_some_and(|c| inner.push(&self.key, c))
+        };
+        let pooled = pooled && conn.is_some_and(|c| self.pool.adopt(&self.key, c));
+        *self.dial.lock() = Some(outcome);
+        self.dial.cv.notify_all();
+        pooled
+    }
+}
+
+impl Drop for DialTurn {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settle(None, DialOutcome::Settled);
+        }
+    }
+}
+
+/// What a request that found no pooled connection to use is to do next.
+enum Turn {
+    /// Dial, then settle the turn: other requests are waiting on it.
+    Dial(DialTurn),
+    /// Dial a connection nobody waits for: the pool has no room for it.
+    DialUnpooled,
+    /// The pool may have changed (a dial this request waited for has ended,
+    /// or a connection appeared): look again.
+    Again,
+}
+
 impl SharedPool {
     fn new() -> Arc<Self> {
         Arc::new(SharedPool {
-            entries: Mutex::new(HashMap::new()),
+            inner: Mutex::new(PoolInner {
+                conns: HashMap::new(),
+                dialing: HashMap::new(),
+            }),
         })
     }
 
     /// Poison-tolerant lock: a panic while another caller held the pool lock
-    /// must not wedge every future request. Only a small map is mutated under
+    /// must not wedge every future request. Only small maps are mutated under
     /// it, so an observer that proceeds past poison sees a valid pool.
-    fn lock(&self) -> std::sync::MutexGuard<'_, PoolMap> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The connections currently pooled for `key`, oldest first.
     fn snapshot(&self, key: &PoolKey) -> Vec<Arc<ConnHandle>> {
-        self.lock().get(key).cloned().unwrap_or_default()
+        self.lock().conns.get(key).cloned().unwrap_or_default()
     }
 
     fn len(&self, key: &PoolKey) -> usize {
-        self.lock().get(key).map_or(0, Vec::len)
+        self.lock().conns.get(key).map_or(0, Vec::len)
+    }
+
+    /// Decide who dials. Called by a request that could use none of `seen`,
+    /// its snapshot of the connections pooled for `key`.
+    ///
+    /// At most one dial per key is under way through here at a time: the
+    /// first request to ask gets the turn, and those that ask while it dials
+    /// wait for it (until `until` at the latest, and not past the
+    /// cancellation of `cancel`) and then share what it pooled. If that
+    /// connection cannot take them all (the peer's stream limit), one of the
+    /// rest gets the next turn. A waiter fails with the dial's own error when
+    /// that error would have been its own too (see [`DialTurn::failed`]).
+    fn dial_turn(
+        self: &Arc<Self>,
+        key: &PoolKey,
+        seen: &[Arc<ConnHandle>],
+        cancel: Option<&crate::cancel::CancelToken>,
+        until: Option<Instant>,
+    ) -> Result<Turn> {
+        let dial = {
+            let mut inner = self.lock();
+            // A connection pooled since the snapshot was taken (a dial ended
+            // in between) has not been tried yet.
+            let unseen = inner.conns.get(key).is_some_and(|bucket| {
+                bucket
+                    .iter()
+                    .any(|c| !seen.iter().any(|s| Arc::ptr_eq(s, c)))
+            });
+            if unseen {
+                return Ok(Turn::Again);
+            }
+            match inner.dialing.get(key) {
+                Some(dial) => Arc::clone(dial),
+                // Nothing to share: a connection that will not be pooled is
+                // of no use to anyone else, so nobody is made to wait for it.
+                None if !inner.has_room(key) => return Ok(Turn::DialUnpooled),
+                None => {
+                    let dial = Arc::new(Dial {
+                        outcome: Mutex::new(None),
+                        cv: Condvar::new(),
+                    });
+                    inner.dialing.insert(key.clone(), Arc::clone(&dial));
+                    return Ok(Turn::Dial(DialTurn {
+                        pool: Arc::clone(self),
+                        key: key.clone(),
+                        dial,
+                        settled: false,
+                    }));
+                }
+            }
+        };
+        dial.wait(cancel, until)?;
+        Ok(Turn::Again)
     }
 
     /// Add a connection. Enforces both caps; on overflow the newcomer is left
@@ -3382,24 +3623,19 @@ impl SharedPool {
     /// than evicting a connection that other requests may be using. Returns
     /// whether it was pooled.
     fn insert(self: &Arc<Self>, key: PoolKey, conn: &Arc<ConnHandle>) -> bool {
-        {
-            let mut map = self.lock();
-            let total: usize = map.values().map(Vec::len).sum();
-            if total >= crate::pool::global_cap() {
-                return false;
-            }
-            let bucket = map.entry(key.clone()).or_default();
-            if bucket.len() >= crate::pool::per_key_cap() {
-                return false;
-            }
-            bucket.push(Arc::clone(conn));
-        }
+        let pushed = self.lock().push(&key, conn);
+        pushed && self.adopt(&key, conn)
+    }
+
+    /// Second half of pooling `conn`, with the pool lock released: tell the
+    /// connection which pool to leave when it dies. False if it already has.
+    fn adopt(self: &Arc<Self>, key: &PoolKey, conn: &Arc<ConnHandle>) -> bool {
         *conn.conn.pool_ref.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Arc::downgrade(self), key.clone()));
         // It may have died between the dial and now, before it knew which
         // pool to leave.
         if !conn.conn.usable() {
-            self.remove(&key, &conn.conn);
+            self.remove(key, &conn.conn);
             return false;
         }
         true
@@ -3413,8 +3649,8 @@ impl SharedPool {
         // the pool up again.
         let mut removed = Vec::new();
         {
-            let mut map = self.lock();
-            if let Some(bucket) = map.get_mut(key) {
+            let mut inner = self.lock();
+            if let Some(bucket) = inner.conns.get_mut(key) {
                 let mut i = 0;
                 while i < bucket.len() {
                     if Arc::ptr_eq(&bucket[i].conn, conn) {
@@ -3424,7 +3660,7 @@ impl SharedPool {
                     }
                 }
                 if bucket.is_empty() {
-                    map.remove(key);
+                    inner.conns.remove(key);
                 }
             }
         }
@@ -5126,6 +5362,11 @@ impl Acquired {
 /// Open a stream for `req`: on a pooled connection to its origin if one has a
 /// free stream slot, else on a new connection, which is then pooled.
 ///
+/// Requests that find nothing to use at the same moment do not dial a
+/// connection each: one dials and the others wait for that connection (see
+/// [`SharedPool::dial_turn`]), bounded by their connect timeout, inactivity
+/// timeout and deadline, and ended by their cancel token.
+///
 /// When every pooled connection is at the peer's
 /// `SETTINGS_MAX_CONCURRENT_STREAMS`, another connection is opened, up to the
 /// pool's per-origin cap; at the cap the request waits for a slot instead
@@ -5147,10 +5388,15 @@ fn acquire_stream(
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
+    // The wait for someone else's dial is this request's connect phase.
+    let dial_wait_until = match (req.connect_timeout.map(|d| Instant::now() + d), give_up) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     // Until a pooled connection takes the request, or a new one is called for.
-    loop {
+    let turn = loop {
         if !eligible || fresh_only {
-            break;
+            break None;
         }
         let conns = pool.snapshot(key);
         let mut busy = None;
@@ -5168,23 +5414,45 @@ fn acquire_stream(
                 Err(StartErr::Fatal(e)) => return Err(e),
             }
         }
-        let Some(busy) = busy else { break };
-        if pool.len(key) < crate::pool::per_key_cap() {
-            break;
+        if let Some(busy) = busy {
+            if pool.len(key) >= crate::pool::per_key_cap() {
+                if req.cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    return Err(Error::Cancelled);
+                }
+                if give_up.is_some_and(|t| Instant::now() >= t) {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "http2: timed out waiting for a free stream",
+                    )));
+                }
+                // In short slices, so a slot freed on another connection is
+                // seen too.
+                busy.wait_for_slot(Duration::from_millis(50));
+                continue;
+            }
         }
-        if req.cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
-            return Err(Error::Cancelled);
+        // Nothing pooled can take the request and there is room for another
+        // connection: dial it, unless someone already is — then wait for
+        // theirs.
+        match pool.dial_turn(key, &conns, req.cancel.as_ref(), dial_wait_until)? {
+            Turn::Dial(turn) => break Some(turn),
+            Turn::DialUnpooled => break None,
+            Turn::Again => {}
         }
-        if give_up.is_some_and(|t| Instant::now() >= t) {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "http2: timed out waiting for a free stream",
-            )));
+    };
+    let conn = match dial(req, trace) {
+        Ok(conn) => conn,
+        Err(e) => {
+            if let Some(turn) = turn {
+                turn.failed(&e);
+            }
+            return Err(e);
         }
-        // In short slices, so a slot freed on another connection is seen too.
-        busy.wait_for_slot(Duration::from_millis(50));
-    }
-    let conn = dial(req, trace)?;
+    };
+    // The dialing request takes its stream before anyone waiting is let onto
+    // the connection, so a stream limit of one cannot leave it out. (An early
+    // return drops `turn`, which sends the waiters off to dial for
+    // themselves.)
     let stream = match conn.start_stream(req, queue_mode, false, trace) {
         Ok(s) => s,
         Err(StartErr::Fatal(e)) => return Err(e),
@@ -5194,7 +5462,10 @@ fn acquire_stream(
             ))
         }
     };
-    let pooled = eligible && pool.insert(key.clone(), &conn);
+    let pooled = match turn {
+        Some(turn) => turn.pooled(&conn),
+        None => eligible && pool.insert(key.clone(), &conn),
+    };
     Ok(Acquired {
         stream,
         reused: false,
@@ -5469,31 +5740,61 @@ fn shared_send_multiplexed(
     let Via { pool, dial } = via;
     let first = &reqs[0];
     let key = PoolKey::from_request(first);
-    let pooled = pool.snapshot(&key).into_iter().find(|c| c.conn.usable());
-    let (conn, pooled) = match pooled {
-        Some(c) => {
+    let limits = Limits::of(first);
+    let dial_wait_until = [
+        first.connect_timeout.map(|d| Instant::now() + d),
+        limits.idle.map(|d| Instant::now() + d),
+        limits.deadline,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    // A pooled connection, one another request is dialing right now, or one
+    // dialed here.
+    let connected = loop {
+        let conns = pool.snapshot(&key);
+        if let Some(c) = conns.iter().find(|c| c.conn.usable()) {
             let _ = writeln!(
                 trace,
                 "* Reusing existing connection from pool (multiplexed)"
             );
-            (c, true)
+            break Ok((Arc::clone(c), true));
         }
-        None => match dial(first, trace) {
-            Ok(c) => {
-                let pooled = pool.insert(key, &c);
-                (c, pooled)
+        match pool.dial_turn(&key, &conns, first.cancel.as_ref(), dial_wait_until) {
+            Ok(Turn::Again) => {}
+            Ok(Turn::Dial(turn)) => {
+                break match dial(first, trace) {
+                    Ok(c) => {
+                        let pooled = turn.pooled(&c);
+                        Ok((c, pooled))
+                    }
+                    Err(e) => {
+                        turn.failed(&e);
+                        Err(e)
+                    }
+                }
             }
-            Err(e) => {
-                // The shared handshake failed (e.g. ALPN didn't select h2).
-                // Fall back to sequential `send` so each request gets the
-                // standard h2→h1.1 negotiation rather than failing the batch.
-                let _ = writeln!(
-                    trace,
-                    "* HTTP/2 connection for multiplexing failed ({e}); issuing requests sequentially"
-                );
-                return reqs.into_iter().map(|r| send(r, trace)).collect();
+            Ok(Turn::DialUnpooled) => {
+                break dial(first, trace).map(|c| {
+                    let pooled = pool.insert(key.clone(), &c);
+                    (c, pooled)
+                })
             }
-        },
+            Err(e) => break Err(e),
+        }
+    };
+    let (conn, pooled) = match connected {
+        Ok(found) => found,
+        Err(e) => {
+            // The shared handshake failed (e.g. ALPN didn't select h2).
+            // Fall back to sequential `send` so each request gets the
+            // standard h2→h1.1 negotiation rather than failing the batch.
+            let _ = writeln!(
+                trace,
+                "* HTTP/2 connection for multiplexing failed ({e}); issuing requests sequentially"
+            );
+            return reqs.into_iter().map(|r| send(r, trace)).collect();
+        }
     };
     let results = run_shared_multiplexed(&conn, &reqs, trace);
     if pooled && conn.conn.usable() {
@@ -9926,6 +10227,368 @@ mod tests {
         // TLS server with ALPN `h2`. Requests that trust the test CA are
         // not pool-eligible, so the pooled case uses a pool of its own.
         // -------------------------------------------------------------
+
+        // --- Dial coalescing -------------------------------------------
+
+        /// How many requests have joined the dial in progress for `key`
+        /// (they wait for it, or are about to); `None` with no dial.
+        fn dial_waiters(pool: &Arc<SharedPool>, key: &PoolKey) -> Option<usize> {
+            let dial = pool.lock().dialing.get(key).cloned()?;
+            // Not waiters: the pool's reference, the dialer's, this one.
+            Some(Arc::strong_count(&dial).saturating_sub(3))
+        }
+
+        /// A dialer's gate: the dial blocks in `pass` until the test `open`s
+        /// it (or for `T`, so that nothing can hang).
+        struct Gate {
+            open: Mutex<bool>,
+            cv: Condvar,
+        }
+
+        impl Gate {
+            fn new() -> Self {
+                Gate {
+                    open: Mutex::new(false),
+                    cv: Condvar::new(),
+                }
+            }
+
+            fn pass(&self) {
+                let guard = self.open.lock().unwrap();
+                let _ = self.cv.wait_timeout_while(guard, T, |open| !*open).unwrap();
+            }
+
+            fn open(&self) {
+                *self.open.lock().unwrap() = true;
+                self.cv.notify_all();
+            }
+        }
+
+        /// Requests that all find the pool empty at the same moment dial ONE
+        /// connection between them: the long-lived event stream and the
+        /// POSTs started alongside it end up on the same socket.
+        #[test]
+        fn simultaneous_first_requests_share_one_dial() {
+            for round in 0..10 {
+                let srv = serve(&[], standard);
+                let origin = srv.origin;
+                let start = std::sync::Barrier::new(8);
+                std::thread::scope(|scope| {
+                    for t in 0..8u8 {
+                        let start = &start;
+                        scope.spawn(move || {
+                            start.wait();
+                            match t {
+                                0 => {
+                                    let r = origin.get("/events/5/2").send_reader().unwrap();
+                                    assert_eq!(r.head().version, "HTTP/2");
+                                    assert_eq!(read_all(r).unwrap(), events(5).into_bytes());
+                                }
+                                1..=3 => {
+                                    let body = pattern(t, 5000);
+                                    let resp = origin.post("/rpc", &body).send().unwrap();
+                                    assert_eq!(resp.version, "HTTP/2");
+                                    let mut want = b"POST /rpc 5000:".to_vec();
+                                    want.extend_from_slice(&body);
+                                    assert_eq!(resp.body, want);
+                                }
+                                4 | 5 => {
+                                    let r = origin.get(&format!("/body/{t}/3000")).send_reader();
+                                    assert_eq!(read_all(r.unwrap()).unwrap(), pattern(t, 3000));
+                                }
+                                _ => {
+                                    let resp = origin.get(&format!("/body/{t}/70000")).send();
+                                    assert_eq!(resp.unwrap().body, pattern(t, 70000));
+                                }
+                            }
+                        });
+                    }
+                });
+                assert_eq!(srv.accepted(), 1, "round {round}: one connection");
+                assert_eq!(srv.conn(0).seen.load(Ordering::SeqCst), 8);
+            }
+        }
+
+        /// Eight requests against an empty private pool whose first dial
+        /// blocks until all the others wait on it, then fails with
+        /// `first_err()`. Returns every request's error and the dial count.
+        fn fail_gated_dial(first_err: fn() -> Error) -> (Vec<Error>, usize) {
+            let pool = SharedPool::new();
+            let gate = Gate::new();
+            let calls = AtomicUsize::new(0);
+            let dialer = |_: &Request, _: &mut dyn Write| -> Result<Arc<ConnHandle>> {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    gate.pass();
+                    return Err(first_err());
+                }
+                Err(Error::BadResponse("test: a second dial".into()))
+            };
+            // Nothing listens here; the dialer never connects anyway.
+            let origin = Origin { port: 1 };
+            let key = PoolKey::from_request(&origin.get("/"));
+            let errors = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        let (pool, dialer) = (&pool, &dialer);
+                        scope.spawn(move || {
+                            let via = Via { pool, dial: dialer };
+                            shared_send(via, &origin.get("/x"), &mut io::sink())
+                        })
+                    })
+                    .collect();
+                eventually("seven requests waiting on the dial", || {
+                    dial_waiters(&pool, &key) == Some(7)
+                });
+                let released = Instant::now();
+                gate.open();
+                let errors: Vec<Error> = threads
+                    .into_iter()
+                    .map(|t| t.join().unwrap().expect_err("request succeeded"))
+                    .collect();
+                assert!(
+                    released.elapsed() < T / 4,
+                    "waiters not woken promptly ({:?})",
+                    released.elapsed()
+                );
+                errors
+            });
+            assert!(pool.lock().dialing.is_empty(), "dial left registered");
+            (errors, calls.load(Ordering::SeqCst))
+        }
+
+        /// A failed dial fails the requests waiting on it with its error, at
+        /// once — they do not each dial an origin known to refuse.
+        #[test]
+        fn failed_dial_fails_every_waiter() {
+            for _ in 0..10 {
+                let (errors, dials) = fail_gated_dial(|| {
+                    Error::Io(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+                });
+                assert_eq!(dials, 1);
+                assert_eq!(errors.len(), 8);
+                for e in &errors {
+                    assert!(
+                        matches!(e, Error::Io(e) if e.kind() == io::ErrorKind::ConnectionRefused),
+                        "{e:?}"
+                    );
+                }
+            }
+        }
+
+        /// A server that does not select `h2` is found out by one handshake:
+        /// every waiter gets `H2NotNegotiated` (and falls back to HTTP/1.1)
+        /// without a dial of its own.
+        #[test]
+        fn alpn_refusal_reaches_every_waiter() {
+            for _ in 0..10 {
+                let (errors, dials) = fail_gated_dial(|| Error::H2NotNegotiated);
+                assert_eq!(dials, 1);
+                assert_eq!(errors.len(), 8);
+                for e in &errors {
+                    assert!(matches!(e, Error::H2NotNegotiated), "{e:?}");
+                }
+            }
+        }
+
+        /// How the first dial of [`handed_on_dial`] goes wrong.
+        #[derive(Clone, Copy, PartialEq)]
+        enum FirstDial {
+            Cancelled,
+            TimedOut,
+            /// It connects, but the connection is dead before the dialing
+            /// request can open its stream.
+            DeadOnArrival,
+        }
+
+        /// A dial that failed for a reason of the dialing request's own
+        /// (cancelled, out of time) — or whose connection was of no use —
+        /// fails only that request: the waiters are woken, ONE of them dials
+        /// and the rest share that connection.
+        fn handed_on_dial(first: FirstDial) {
+            let srv = serve(&[], standard);
+            let origin = srv.origin;
+            let pool = SharedPool::new();
+            let gate = Gate::new();
+            let calls = AtomicUsize::new(0);
+            let dialer = |req: &Request, _: &mut dyn Write| -> Result<Arc<ConnHandle>> {
+                if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return test_h2c::dial_plain(origin.port, req.h2_recv_window);
+                }
+                gate.pass();
+                match first {
+                    FirstDial::Cancelled => Err(Error::Cancelled),
+                    FirstDial::TimedOut => Err(Error::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "connect timed out",
+                    ))),
+                    FirstDial::DeadOnArrival => {
+                        let conn = test_h2c::dial_plain(origin.port, req.h2_recv_window)?;
+                        conn.conn.kill(Error::UnexpectedEof);
+                        Ok(conn)
+                    }
+                }
+            };
+            let key = PoolKey::from_request(&origin.get("/"));
+            let results = std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8u8)
+                    .map(|t| {
+                        let (pool, dialer) = (&pool, &dialer);
+                        scope.spawn(move || {
+                            let via = Via { pool, dial: dialer };
+                            let req = origin.get(&format!("/body/{t}/2000"));
+                            shared_send(via, &req, &mut io::sink())
+                                .map(|resp| assert_eq!(resp.body, pattern(t, 2000)))
+                        })
+                    })
+                    .collect();
+                eventually("seven requests waiting on the dial", || {
+                    dial_waiters(&pool, &key) == Some(7)
+                });
+                gate.open();
+                threads
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let failed: Vec<&Error> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+            assert_eq!(failed.len(), 1, "only the first dialer fails: {failed:?}");
+            match first {
+                FirstDial::Cancelled => assert!(matches!(failed[0], Error::Cancelled)),
+                FirstDial::TimedOut => assert!(
+                    matches!(failed[0], Error::Io(e) if e.kind() == io::ErrorKind::TimedOut)
+                ),
+                FirstDial::DeadOnArrival => assert!(matches!(failed[0], Error::BadResponse(_))),
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "one more dial, not seven");
+            let conns = if first == FirstDial::DeadOnArrival {
+                2
+            } else {
+                1
+            };
+            assert_eq!(srv.accepted(), conns);
+            assert_eq!(pool.len(&key), 1);
+            assert!(pool.lock().dialing.is_empty());
+        }
+
+        #[test]
+        fn dialers_own_failure_hands_the_dial_on() {
+            for _ in 0..4 {
+                handed_on_dial(FirstDial::Cancelled);
+                handed_on_dial(FirstDial::TimedOut);
+                handed_on_dial(FirstDial::DeadOnArrival);
+            }
+        }
+
+        /// A request waiting on someone else's slow dial still answers to
+        /// its own connect timeout, inactivity timeout, deadline and cancel
+        /// token — and giving up disturbs neither the dial nor its dialer.
+        #[test]
+        fn waiter_gives_up_during_a_slow_dial() {
+            let srv = serve(&[], standard);
+            let origin = srv.origin;
+            let pool = SharedPool::new();
+            let gate = Gate::new();
+            let calls = AtomicUsize::new(0);
+            let dialer = |req: &Request, _: &mut dyn Write| -> Result<Arc<ConnHandle>> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                gate.pass();
+                test_h2c::dial_plain(origin.port, req.h2_recv_window)
+            };
+            let key = PoolKey::from_request(&origin.get("/"));
+            let short = Duration::from_millis(60);
+            std::thread::scope(|scope| {
+                let via = Via {
+                    pool: &pool,
+                    dial: &dialer,
+                };
+                let send = |req: Request| shared_send(via, &req, &mut io::sink());
+                let (pool, dialer) = (&pool, &dialer);
+                let first = scope.spawn(move || {
+                    let via = Via { pool, dial: dialer };
+                    shared_send(via, &origin.get("/body/1/100"), &mut io::sink())
+                });
+                eventually("the dial to start", || dial_waiters(pool, &key) == Some(0));
+
+                let timed_out = |req: Request, what: &str| {
+                    let started = Instant::now();
+                    let err = send(req).expect_err(what);
+                    let took = started.elapsed();
+                    assert!(
+                        matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::TimedOut),
+                        "{what}: {err:?}"
+                    );
+                    assert!(took >= short && took < T / 4, "{what}: {took:?}");
+                };
+                timed_out(origin.get("/a").connect_timeout(short), "connect timeout");
+                timed_out(origin.get("/b").read_timeout(Some(short)), "read timeout");
+                timed_out(origin.get("/c").max_time(short), "deadline");
+
+                // Cancelled while it waits ...
+                let token = crate::CancelToken::new();
+                let waiter = {
+                    let token = token.clone();
+                    scope.spawn(move || {
+                        let via = Via { pool, dial: dialer };
+                        let req = origin.get("/d").cancel_token(token);
+                        shared_send(via, &req, &mut io::sink())
+                    })
+                };
+                eventually("the waiter to join", || dial_waiters(pool, &key) == Some(1));
+                let cancelled = Instant::now();
+                token.cancel();
+                let err = waiter.join().unwrap().expect_err("cancelled waiter");
+                assert!(matches!(err, Error::Cancelled), "{err:?}");
+                assert!(cancelled.elapsed() < T / 4);
+                // ... and cancelled before it starts to.
+                let err = send(origin.get("/e").cancel_token(token)).expect_err("pre-cancelled");
+                assert!(matches!(err, Error::Cancelled), "{err:?}");
+
+                // None of that touched the dial, which now completes.
+                assert_eq!(dial_waiters(pool, &key), Some(0));
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                gate.open();
+                let resp = first.join().unwrap().unwrap();
+                assert_eq!(resp.body, pattern(1, 100));
+                assert_eq!(send(origin.get("/body/2/50")).unwrap().body, pattern(2, 50));
+            });
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(srv.accepted(), 1);
+            assert_eq!(
+                srv.conn(0).seen.load(Ordering::SeqCst),
+                2,
+                "nothing sent twice"
+            );
+        }
+
+        /// With the peer's stream limit reached on the connection everyone
+        /// waited for, the next connection is again dialed by one request
+        /// only: never more connections than the streams need.
+        #[test]
+        fn stream_limit_overflow_dials_one_at_a_time() {
+            let srv = serve(&[(S_MAX_CONCURRENT_STREAMS, 1)], standard);
+            let origin = srv.origin;
+            // The first stream stays open, so the connection stays full.
+            let mut held = origin.get("/events/1000000/2").send_reader().unwrap();
+            let mut first = [0u8; 8];
+            held.read_exact(&mut first).unwrap();
+            assert_eq!(srv.accepted(), 1);
+            let start = std::sync::Barrier::new(6);
+            std::thread::scope(|scope| {
+                for t in 0..6u8 {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        let resp = origin.get(&format!("/body/{t}/500")).send().unwrap();
+                        assert_eq!(resp.body, pattern(t, 500));
+                    });
+                }
+            });
+            // Six short requests behind a full connection: the per-origin cap
+            // (4) bounds what they may open, whatever the interleaving.
+            let accepted = srv.accepted();
+            assert!((2..=4).contains(&accepted), "{accepted} connections");
+            drop(held);
+        }
 
         /// A TLS HTTP/2 server answering each request as it completes, on
         /// the connection's one thread: `GET /body/<seed>/<len>` with
