@@ -1081,11 +1081,21 @@ impl Request {
     /// `Content-Length`) is still removed.
     ///
     /// On a direct HTTP/1.1 connection the body streams straight off the socket
-    /// (over HTTP/1.1 for both `http://` and `https://`, ALPN unset), whatever
-    /// its framing: a chunked body is de-chunked incrementally. A non-HTTP/1.1
-    /// transport (custom/SOCKS/HTTPS-proxy connector, or a forced
-    /// `--http2`/`--http3` preference) is buffered via the normal send path; the
-    /// `Read` is identical either way. Redirects are followed when
+    /// (over HTTP/1.1 for both `http://` and `https://`), whatever its framing:
+    /// a chunked body is de-chunked incrementally. A custom/SOCKS/HTTPS-proxy
+    /// connector, or a forced `--http3` preference, is buffered via the normal
+    /// send path; the `Read` is identical either way.
+    ///
+    /// Over `https://`, HTTP/2 is used when the server selects it (and
+    /// `--http1.1` is not forced). The body is then read off one stream of the
+    /// pooled HTTP/2 connection to that origin, which other requests — from
+    /// other threads, through any of the `send*` methods — use at the same
+    /// time: a long-lived response can be read while further requests are made,
+    /// all on one connection. Reading is what lets the server send more of this
+    /// body, so an unread body holds back only itself; dropping the reader early
+    /// cancels its stream and leaves the connection in the pool.
+    ///
+    /// Redirects are followed when
     /// [`follow_redirects`](Self::follow_redirects) is set; cookie jars and
     /// Digest auth are not applied on this low-level path.
     ///
@@ -1986,10 +1996,11 @@ impl Response {
 ///
 /// On a direct HTTP/1.1 connection with a `Content-Length`, chunked, or
 /// connection-close-delimited body, the bytes stream straight off the socket
-/// and are never all held in memory at once. Any non-HTTP/1.1 transport (a
-/// custom/SOCKS/HTTPS-proxy connector, or a forced HTTP/2/3 preference) is
-/// buffered once and then read back from memory — the `Read` interface is
-/// identical either way.
+/// and are never all held in memory at once. A custom/SOCKS/HTTPS-proxy
+/// connector, or a forced HTTP/3 preference, is buffered once and then read
+/// back from memory — the `Read` interface is identical either way. An HTTP/2
+/// response body is read incrementally off its stream; see
+/// [`Request::send_reader`].
 ///
 /// # Connection reuse
 ///

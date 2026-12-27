@@ -114,7 +114,15 @@ impl TestServer {
             (LEAF_CERT_PEM, LEAF_KEY_PEM)
         };
         TestServer {
-            cfg: Self::build(min, max, cert, key),
+            cfg: Self::build(min, max, cert, key, &[]),
+        }
+    }
+
+    /// A trusted server that selects among `alpn` (e.g. `[b"h2"]`) when the
+    /// client offers ALPN.
+    pub(crate) fn with_alpn(min: ProtocolVersion, max: ProtocolVersion, alpn: &[&[u8]]) -> Self {
+        TestServer {
+            cfg: Self::build(min, max, LEAF_CERT_PEM, LEAF_KEY_PEM, alpn),
         }
     }
 
@@ -124,6 +132,7 @@ impl TestServer {
         max: ProtocolVersion,
         cert: &str,
         key: &str,
+        alpn: &[&[u8]],
     ) -> std::sync::Arc<rustls::ServerConfig> {
         use std::sync::{Arc, OnceLock};
         static STORE: OnceLock<Arc<rustls::server::ServerSessionMemoryCache>> = OnceLock::new();
@@ -150,6 +159,7 @@ impl TestServer {
         // One store for every test server: TLS 1.2 session IDs and TLS 1.3
         // (stateful) tickets minted by one are resumable on another.
         cfg.session_storage = store.clone();
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
         Arc::new(cfg)
     }
 
@@ -159,6 +169,7 @@ impl TestServer {
         max: ProtocolVersion,
         cert: &str,
         key: &str,
+        alpn: &[&[u8]],
     ) -> purecrypto::tls::Config {
         let pc = |v: ProtocolVersion| match v {
             ProtocolVersion::TLSv1_3 => purecrypto::tls::ProtocolVersion::TLSv1_3,
@@ -169,6 +180,7 @@ impl TestServer {
         purecrypto::tls::Config::builder()
             .tls_only()
             .versions(pc(min), pc(max))
+            .alpn(alpn.iter().map(|p| p.to_vec()).collect())
             .identity(chain, key)
             // One ticket key for every test server, so any of them resumes.
             .ticket_key([0x5a; 32])

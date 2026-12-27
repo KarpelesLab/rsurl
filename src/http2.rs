@@ -5129,7 +5129,7 @@ impl Acquired {
 /// When every pooled connection is at the peer's
 /// `SETTINGS_MAX_CONCURRENT_STREAMS`, another connection is opened, up to the
 /// pool's per-origin cap; at the cap the request waits for a slot instead
-/// (bounded by its inactivity timeout). `fresh_only` skips the pool lookup —
+/// (bounded by its inactivity timeout and deadline). `fresh_only` skips the pool lookup —
 /// the retry after a stale pooled connection failed. A request that is not
 /// `eligible` neither looks in the pool nor leaves its connection there.
 fn acquire_stream(
@@ -5142,8 +5142,16 @@ fn acquire_stream(
 ) -> Result<Acquired> {
     let Via { pool, dial } = via;
     let key = &PoolKey::from_request(req);
-    let give_up = req.read_timeout.map(|d| Instant::now() + d);
-    while eligible && !fresh_only {
+    let limits = Limits::of(req);
+    let give_up = match (limits.idle.map(|d| Instant::now() + d), limits.deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    // Until a pooled connection takes the request, or a new one is called for.
+    loop {
+        if !eligible || fresh_only {
+            break;
+        }
         let conns = pool.snapshot(key);
         let mut busy = None;
         for c in &conns {
@@ -5163,6 +5171,9 @@ fn acquire_stream(
         let Some(busy) = busy else { break };
         if pool.len(key) < crate::pool::per_key_cap() {
             break;
+        }
+        if req.cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Err(Error::Cancelled);
         }
         if give_up.is_some_and(|t| Instant::now() >= t) {
             return Err(Error::Io(io::Error::new(
@@ -8940,7 +8951,7 @@ mod tests {
                     F_SETTINGS if f.flags & FLAG_ACK == 0 => {
                         {
                             let mut st = conn.lock();
-                            for e in f.payload.chunks_exact(6) {
+                            for e in f.payload.as_chunks::<6>().0 {
                                 let id = u16::from_be_bytes([e[0], e[1]]);
                                 let val = u32::from_be_bytes([e[2], e[3], e[4], e[5]]);
                                 if id == S_INITIAL_WINDOW_SIZE {
@@ -9503,9 +9514,14 @@ mod tests {
 
             let err = srv.get("/doomed").send().unwrap_err();
             assert!(err.to_string().contains("reset by server"), "{err}");
-            let r = srv.get("/doomed").send_reader().unwrap();
-            let err = read_all(r).unwrap_err();
-            assert!(err.to_string().contains("reset by server"), "{err}");
+            // Streamed, the reset shows either before the head is handed
+            // out or on the read after it, whichever the reader thread gets
+            // to first.
+            let err = match srv.get("/doomed").send_reader() {
+                Ok(r) => read_all(r).unwrap_err().to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(err.contains("reset by server"), "{err}");
 
             let rest = read_all(live).unwrap();
             assert_eq!(rest.len() + 8, events(20).len());
@@ -9901,6 +9917,233 @@ mod tests {
             b.record_control_frame(F_PING, 0).unwrap();
             assert_eq!(b.ping, 0);
             assert!(b.period_start.unwrap().elapsed() < Duration::from_secs(5));
+        }
+
+        // -------------------------------------------------------------
+        // The same over real TLS: the production transport (`TlsIo`, a
+        // concurrent `TlsConn` read by the reader thread while request
+        // threads write) and the production dial, against the in-process
+        // TLS server with ALPN `h2`. Requests that trust the test CA are
+        // not pool-eligible, so the pooled case uses a pool of its own.
+        // -------------------------------------------------------------
+
+        /// A TLS HTTP/2 server answering each request as it completes, on
+        /// the connection's one thread: `GET /body/<seed>/<len>` with
+        /// `pattern(seed, len)`, anything else with the request body.
+        /// Returns its port, the number of connections accepted, and a
+        /// channel that reports each connection ending.
+        fn serve_tls() -> (u16, Arc<AtomicUsize>, mpsc::Receiver<()>) {
+            use crate::tls::test_server::TestServer;
+            use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
+            let tls = Arc::new(TestServer::with_alpn(TLSv1_2, TLSv1_3, &[b"h2"]));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let (ended_tx, ended_rx) = mpsc::channel();
+            let counter = Arc::clone(&accepted);
+            std::thread::spawn(move || {
+                for sock in listener.incoming() {
+                    let Ok(sock) = sock else { break };
+                    let _ = sock.set_nonblocking(false);
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let tls = Arc::clone(&tls);
+                    let ended = ended_tx.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(mut conn) = tls.accept(sock) {
+                            let _ = serve_tls_conn(&mut conn);
+                        }
+                        let _ = ended.send(());
+                    });
+                }
+            });
+            (port, accepted, ended_rx)
+        }
+
+        fn serve_tls_conn<S: Read + Write>(conn: &mut S) -> io::Result<()> {
+            let mut preface = [0u8; 24];
+            conn.read_exact(&mut preface)?;
+            let settings = |flags| Frame {
+                typ: F_SETTINGS,
+                flags,
+                stream_id: 0,
+                payload: Vec::new(),
+            };
+            write_frame(conn, &settings(0))?;
+            conn.flush()?;
+            let mut decoder = Decoder::new();
+            let mut open: HashMap<u32, (String, Vec<u8>)> = HashMap::new();
+            loop {
+                let f = read_frame(conn)?;
+                let mut complete = None;
+                match f.typ {
+                    F_SETTINGS if f.flags & FLAG_ACK == 0 => {
+                        write_frame(conn, &settings(FLAG_ACK))?
+                    }
+                    F_HEADERS => {
+                        let fields = decoder
+                            .decode_block(&f.payload)
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        let path = fields
+                            .iter()
+                            .find(|(k, _)| k == ":path")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        if f.flags & FLAG_END_STREAM != 0 {
+                            complete = Some((f.stream_id, path, Vec::new()));
+                        } else {
+                            open.insert(f.stream_id, (path, Vec::new()));
+                        }
+                    }
+                    F_DATA => {
+                        if !f.payload.is_empty() {
+                            let n = f.payload.len() as u32;
+                            write_frame(conn, &window_update_frame(0, n))?;
+                            write_frame(conn, &window_update_frame(f.stream_id, n))?;
+                        }
+                        if let Some((_, body)) = open.get_mut(&f.stream_id) {
+                            body.extend_from_slice(&f.payload);
+                        }
+                        if f.flags & FLAG_END_STREAM != 0 {
+                            complete = open
+                                .remove(&f.stream_id)
+                                .map(|(path, body)| (f.stream_id, path, body));
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some((id, path, body)) = complete {
+                    let parts: Vec<&str> = path.split('/').collect();
+                    let out = match parts.get(1).copied() {
+                        Some("body") => {
+                            pattern(parts[2].parse().unwrap(), parts[3].parse().unwrap())
+                        }
+                        _ => body,
+                    };
+                    write_frame(conn, &fields_frame(id, &[(":status", "200")], false))?;
+                    // Well inside the client's (8 MiB) windows: no
+                    // flow-control bookkeeping needed here.
+                    let mut chunks = out.chunks(16_384).peekable();
+                    if chunks.peek().is_none() {
+                        write_frame(conn, &synth_data(id, b"", true))?;
+                    }
+                    while let Some(chunk) = chunks.next() {
+                        write_frame(conn, &synth_data(id, chunk, chunks.peek().is_none()))?;
+                    }
+                }
+                conn.flush()?;
+            }
+        }
+
+        /// A request to the TLS server that trusts the test CA.
+        fn tls_req(method: &str, port: u16, path: &str, ca: &std::path::Path) -> Request {
+            Request::new(method, &format!("https://localhost:{port}{path}"))
+                .unwrap()
+                .ca_bundle(ca.to_str().unwrap())
+                .read_timeout(Some(T))
+        }
+
+        /// `send_reader` over real TLS with ALPN: HTTP/2 is negotiated, the
+        /// body is read off the stream, and the (unpooled, since the request
+        /// brings its own CA) connection is closed when the reader is done.
+        #[test]
+        fn tls_send_reader_negotiates_h2() {
+            let (port, accepted, ended) = serve_tls();
+            let ca = crate::tls::test_server::ca_file();
+            let r = tls_req("GET", port, "/body/5/100000", &ca).send_reader();
+            let mut r = r.unwrap();
+            assert_eq!(r.head().version, "HTTP/2");
+            let mut body = Vec::new();
+            r.read_to_end(&mut body).unwrap();
+            assert_eq!(body, pattern(5, 100_000));
+            drop(r);
+            ended
+                .recv_timeout(T)
+                .expect("connection not closed with its last user");
+            // A POST with a body, and the buffered and sink paths (which
+            // dial unshared connections for such a request).
+            let echo = pattern(9, 40_000);
+            let r = tls_req("POST", port, "/echo", &ca)
+                .body(echo.clone())
+                .send_reader()
+                .unwrap();
+            assert_eq!(read_all(r).unwrap(), echo);
+            let resp = tls_req("GET", port, "/body/1/3000", &ca).send().unwrap();
+            assert_eq!(
+                (resp.version.as_str(), resp.body),
+                ("HTTP/2", pattern(1, 3000))
+            );
+            let mut sink = Vec::new();
+            tls_req("GET", port, "/body/2/3000", &ca)
+                .send_download(&mut sink, None, &mut io::sink())
+                .unwrap();
+            assert_eq!(sink, pattern(2, 3000));
+            let _ = std::fs::remove_file(&ca);
+            assert_eq!(accepted.load(Ordering::SeqCst), 4);
+        }
+
+        /// Concurrent requests of every kind over ONE pooled TLS connection:
+        /// request threads write while the reader thread reads, through the
+        /// concurrent TLS engine.
+        #[test]
+        fn tls_concurrent_streams_share_one_connection() {
+            let (port, accepted, ended) = serve_tls();
+            let ca = crate::tls::test_server::ca_file();
+            let pool = SharedPool::new();
+            // Dial once, so every thread finds the connection pooled.
+            {
+                let via = Via {
+                    pool: &pool,
+                    dial: &dial_shared,
+                };
+                let first = tls_req("GET", port, "/body/0/10", &ca);
+                let resp = shared_send(via, &first, &mut io::sink()).unwrap();
+                assert_eq!(resp.body, pattern(0, 10));
+                assert!(resp.tls.is_some());
+            }
+            std::thread::scope(|scope| {
+                for t in 0..4u8 {
+                    let (pool, ca) = (&pool, &ca);
+                    scope.spawn(move || {
+                        let via = Via {
+                            pool,
+                            dial: &dial_shared,
+                        };
+                        for i in 0..8u8 {
+                            let seed = t * 8 + i;
+                            let len = 1000 + 4000 * i as usize;
+                            let want = pattern(seed, len);
+                            let get = tls_req("GET", port, &format!("/body/{seed}/{len}"), ca);
+                            let post = tls_req("POST", port, "/echo", ca).body(want.clone());
+                            let got = match i % 4 {
+                                0 => shared_send(via, &get, &mut io::sink()).unwrap().body,
+                                1 => shared_send(via, &post, &mut io::sink()).unwrap().body,
+                                2 => {
+                                    let (head, body) =
+                                        shared_open_reader(via, &post, true, &mut io::sink())
+                                            .unwrap();
+                                    assert_eq!(head.status, 200);
+                                    read_all(body).unwrap()
+                                }
+                                _ => {
+                                    let mut sink = Vec::new();
+                                    shared_send_to(via, &get, &mut sink, None, &mut io::sink())
+                                        .unwrap();
+                                    sink
+                                }
+                            };
+                            assert_eq!(got, want, "thread {t} request {i}");
+                        }
+                    });
+                }
+            });
+            let _ = std::fs::remove_file(&ca);
+            assert_eq!(accepted.load(Ordering::SeqCst), 1, "one TLS connection");
+            // The pool held the last reference: dropping it closes the
+            // socket and ends the reader thread.
+            drop(pool);
+            ended
+                .recv_timeout(T)
+                .expect("connection not closed with the pool");
         }
     }
 }
