@@ -122,7 +122,13 @@ cacrt = { version = "0.1", optional = true }
 # don't pull in cmake/nasm (which the default `aws-lc-rs` provider needs on
 # Windows). `tls12` is opt-in in rustls 0.23; we want it on for parity with
 # the purecrypto backend.
-rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "ring", "tls12", "logging"] }
+# Capped below 0.23.48: that release deprecates the `ring` provider
+# (`crypto::ring::default_provider`, "no support for post-quantum algorithms")
+# and the provider-less `ClientConfig`/`ServerConfig` builders, leaving
+# aws-lc-rs (a C/asm build) as the only undeprecated provider. CI denies
+# warnings, so stay on the last release where `ring` is clean until the backend's
+# provider is decided.
+rustls = { version = ">=0.23.20, <0.23.48", optional = true, default-features = false, features = ["std", "ring", "tls12", "logging"] }
 rustls-pemfile = { version = "2", optional = true }
 # gzip / zlib / raw-deflate / zstd / brotli / lzw codecs. `compcol` is our own
 # pure-Rust compression collection; `std` enables the `io` adapter we use to
