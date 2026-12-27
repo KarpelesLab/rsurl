@@ -3779,13 +3779,13 @@ fn pool_eligible(req: &Request) -> bool {
 
 /// Send a single request/response over HTTP/2.
 ///
-/// A pool-eligible request (see [`pool_eligible`]) goes on a shared pooled
+/// A pool-eligible request (see `pool_eligible`) goes on a shared pooled
 /// connection for its `(scheme, host, port)`: it opens the next stream on a
 /// connection that may be carrying other requests at that moment, and the
 /// connection stays in the pool afterwards. With none pooled, one is dialed
 /// and pooled. A request that fails on a reused connection before the server
 /// can have acted on it is re-sent once on a fresh connection (see
-/// [`StreamFail::retryable`]).
+/// `StreamFail::retryable`).
 ///
 /// Any other request dials a connection of its own, which is closed when the
 /// response is complete.
