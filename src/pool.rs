@@ -27,15 +27,21 @@
 //!   engine, so the next request resumes the negotiated session.
 //! * **LIFO checkout** — most-recently-used first (most likely still alive).
 //! * **Two caps**: per-key and global, defaulting to 4 and 32 and tunable at
-//!   runtime via [`configure`] (shared with the `http2.rs` pool). Returns past
-//!   the cap drop the connection on the floor.
-//! * **No idle timeout**. Stale connections are detected at checkout time by the
-//!   caller — it retries on a fresh socket once if the pooled one was killed.
+//!   runtime via [`configure`] (shared with the `http2.rs` pool). A return past
+//!   a cap closes the *oldest* idle connection it competes with and keeps the
+//!   fresh one, which is the likelier of the two to still be alive.
+//! * **Idle eviction without a thread**: every entry records when it was
+//!   parked, and both checkout and release close whatever has sat idle longer
+//!   than `MAX_IDLE` — so sockets the server has long since closed neither
+//!   get handed out nor keep counting against the global cap. A connection
+//!   that died *within* that age is still detected by the caller at checkout
+//!   time — it retries on a fresh socket once if the pooled one was killed.
 
 use std::collections::HashMap;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Default per-authority cap.
 const DEFAULT_PER_KEY_CAP: usize = 4;
@@ -47,10 +53,16 @@ const DEFAULT_GLOBAL_CAP: usize = 32;
 static PER_KEY_CAP: AtomicUsize = AtomicUsize::new(DEFAULT_PER_KEY_CAP);
 static GLOBAL_CAP: AtomicUsize = AtomicUsize::new(DEFAULT_GLOBAL_CAP);
 
+/// How long a parked connection may sit idle before it is closed instead of
+/// reused. Servers and middleboxes drop idle keep-alive connections after a
+/// while (commonly 60–120 s), and writing a request to one of those costs a
+/// failed attempt; curl draws the same line at 118 s.
+const MAX_IDLE: Duration = Duration::from_secs(118);
+
 /// Set the connection-pool size limits at runtime (applies to both the HTTP/1.1
 /// and HTTP/2 pools): at most `per_key` idle connections per origin and `total`
 /// idle connections overall. Each is clamped to a minimum of 1. Takes effect on
-/// subsequent connection releases; already-pooled connections are unaffected.
+/// subsequent connection releases; connections already pooled stay until then.
 pub fn configure(per_key: usize, total: usize) {
     PER_KEY_CAP.store(per_key.max(1), Ordering::Relaxed);
     GLOBAL_CAP.store(total.max(1), Ordering::Relaxed);
@@ -112,7 +124,14 @@ pub(crate) struct Key {
 /// Keying (`Key`) and the per-key/global caps are shared with [`Pool`] via
 /// [`configure`], so the two pools obey one configured budget shape.
 pub(crate) struct CorePool<C> {
-    entries: HashMap<Key, Vec<C>>,
+    /// Per key, oldest first: releases push at the back, checkout pops there.
+    entries: HashMap<Key, Vec<Idle<C>>>,
+}
+
+/// A parked connection and when it was parked.
+struct Idle<C> {
+    conn: C,
+    since: Instant,
 }
 
 impl<C> CorePool<C> {
@@ -123,30 +142,80 @@ impl<C> CorePool<C> {
     }
 
     /// Pop one parked conn for `key`, LIFO (most-recently-used first).
+    /// Connections idle for longer than [`MAX_IDLE`] are closed, not returned.
     pub(crate) fn checkout(&mut self, key: &Key) -> Option<C> {
+        self.checkout_at(key, Instant::now())
+    }
+
+    /// Park `conn` for reuse under `key`. Both caps hold afterwards: where
+    /// `conn` would exceed one, the longest-idle connection in its way is
+    /// closed to make room.
+    pub(crate) fn release(&mut self, key: Key, conn: C) {
+        self.release_at(key, conn, Instant::now());
+    }
+
+    /// [`checkout`](Self::checkout) at the given time.
+    fn checkout_at(&mut self, key: &Key, now: Instant) -> Option<C> {
+        self.evict_expired(now);
         let bucket = self.entries.get_mut(key)?;
-        let c = bucket.pop();
+        let idle = bucket.pop();
         if bucket.is_empty() {
             self.entries.remove(key);
         }
-        c
+        idle.map(|i| i.conn)
     }
 
-    /// Park `conn` for reuse under `key`, enforcing both caps (overflow drops it).
-    pub(crate) fn release(&mut self, key: Key, conn: C) {
-        let total: usize = self.entries.values().map(Vec::len).sum();
-        if total >= global_cap() {
-            return;
+    /// [`release`](Self::release) at the given time.
+    fn release_at(&mut self, key: Key, conn: C, now: Instant) {
+        self.evict_expired(now);
+        // Per-key cap: the oldest for this key makes way.
+        let per_key = per_key_cap();
+        if let Some(bucket) = self.entries.get_mut(&key) {
+            if bucket.len() >= per_key {
+                bucket.drain(..=bucket.len() - per_key);
+            }
         }
-        let bucket = self.entries.entry(key).or_default();
-        if bucket.len() >= per_key_cap() {
-            return;
-        }
-        bucket.push(conn);
+        // Global cap: the oldest anywhere makes way.
+        let global = global_cap();
+        while self.len() >= global && self.evict_oldest() {}
+        self.entries
+            .entry(key)
+            .or_default()
+            .push(Idle { conn, since: now });
     }
 
-    #[cfg(test)]
-    fn total_len(&self) -> usize {
+    /// Close every connection parked for longer than [`MAX_IDLE`] as of `now`.
+    fn evict_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, bucket| {
+            // `saturating_`: an entry parked "after" `now` is simply not old.
+            bucket.retain(|i| now.saturating_duration_since(i.since) <= MAX_IDLE);
+            !bucket.is_empty()
+        });
+    }
+
+    /// Close the connection that has been parked the longest, if there is one.
+    fn evict_oldest(&mut self) -> bool {
+        // A bucket is oldest-first, so only the heads compete.
+        let oldest = self
+            .entries
+            .iter()
+            .filter_map(|(key, bucket)| bucket.first().map(|i| (i.since, key)))
+            .min_by_key(|(since, _)| *since)
+            .map(|(_, key)| key.clone());
+        let Some(key) = oldest else {
+            return false;
+        };
+        if let Some(bucket) = self.entries.get_mut(&key) {
+            bucket.remove(0);
+            if bucket.is_empty() {
+                self.entries.remove(&key);
+            }
+        }
+        true
+    }
+
+    /// Parked connections, all keys together.
+    fn len(&self) -> usize {
         self.entries.values().map(Vec::len).sum()
     }
 }
@@ -205,7 +274,7 @@ mod tests {
             // across many keys to actually exercise the global cap.
             p.release(k("h", i as u16), i);
         }
-        assert_eq!(p.total_len(), cap);
+        assert_eq!(p.len(), cap);
     }
 
     #[test]
@@ -220,14 +289,119 @@ mod tests {
         assert_eq!(p.checkout(&k("h", 80)), Some(2));
         assert_eq!(p.checkout(&k("h", 80)), Some(1));
         assert_eq!(p.checkout(&k("h", 80)), None);
-        assert_eq!(p.total_len(), 0);
+        assert_eq!(p.len(), 0);
 
-        // Per-key cap is enforced; overflow is dropped.
+        // Per-key cap is enforced; the oldest make way for the newest.
         let cap = per_key_cap();
         for i in 0..(cap as u32 + 3) {
             p.release(k("h", 80), i);
         }
-        assert_eq!(p.total_len(), cap);
+        assert_eq!(p.len(), cap);
+        assert_eq!(p.checkout(&k("h", 80)), Some(cap as u32 + 2));
+        let mut rest = Vec::new();
+        while let Some(c) = p.checkout(&k("h", 80)) {
+            rest.push(c);
+        }
+        assert_eq!(rest, [5, 4, 3], "the three oldest were evicted");
+    }
+
+    #[test]
+    fn idle_entries_expire_on_checkout() {
+        let _g = CAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        configure(DEFAULT_PER_KEY_CAP, DEFAULT_GLOBAL_CAP);
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        let mut p: CorePool<u32> = CorePool::new();
+        p.release_at(k("h", 80), 1, t0);
+        p.release_at(k("h", 80), 2, t0 + secs(60));
+        p.release_at(k("other", 80), 3, t0);
+        // Exactly at the limit is still good.
+        assert_eq!(
+            p.checkout_at(&k("h", 80), t0 + secs(60) + MAX_IDLE),
+            Some(2)
+        );
+        assert_eq!(p.len(), 0, "the two parked at t0 had expired by then");
+        assert_eq!(p.checkout_at(&k("h", 80), t0 + secs(60) + MAX_IDLE), None);
+
+        // A checkout for one key sweeps the others too, and never hands out
+        // an expired connection even when it is the only one.
+        p.release_at(k("h", 80), 4, t0);
+        p.release_at(k("other", 80), 5, t0);
+        p.release_at(k("other", 80), 6, t0 + secs(10));
+        let later = t0 + MAX_IDLE + secs(1);
+        assert_eq!(p.checkout_at(&k("h", 80), later), None);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.checkout_at(&k("other", 80), later), Some(6));
+        assert!(p.entries.is_empty(), "no empty buckets left behind");
+
+        // A clock reading older than the park time is not "expired".
+        p.release_at(k("h", 80), 7, t0 + secs(5));
+        assert_eq!(p.checkout_at(&k("h", 80), t0), Some(7));
+    }
+
+    #[test]
+    fn idle_entries_expire_on_release() {
+        let _g = CAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        configure(DEFAULT_PER_KEY_CAP, DEFAULT_GLOBAL_CAP);
+        let t0 = Instant::now();
+        let mut p: CorePool<u32> = CorePool::new();
+        for i in 0..5u16 {
+            p.release_at(k("stale", i), u32::from(i), t0);
+        }
+        assert_eq!(p.len(), 5);
+        // Parking anything, under any key, closes what has gone stale.
+        p.release_at(k("h", 80), 99, t0 + MAX_IDLE + Duration::from_millis(1));
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.entries.len(), 1);
+        assert_eq!(p.checkout(&k("h", 80)), Some(99));
+    }
+
+    #[test]
+    fn release_at_global_cap_evicts_the_oldest() {
+        let _g = CAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        configure(2, 3);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut p: CorePool<u32> = CorePool::new();
+        p.release_at(k("b", 80), 10, at(1));
+        p.release_at(k("a", 80), 20, at(0)); // the oldest, though parked later
+        p.release_at(k("b", 80), 11, at(2));
+        assert_eq!(p.len(), 3);
+        // At the global cap: the fresh connection is kept, the oldest goes.
+        p.release_at(k("c", 80), 30, at(3));
+        assert_eq!(p.len(), 3);
+        assert_eq!(p.checkout_at(&k("a", 80), at(3)), None);
+        assert!(!p.entries.contains_key(&k("a", 80)));
+        // Again, now from a bucket that keeps another entry.
+        p.release_at(k("d", 80), 40, at(4));
+        assert_eq!(p.len(), 3);
+        assert_eq!(p.checkout_at(&k("b", 80), at(4)), Some(11));
+        assert_eq!(p.checkout_at(&k("b", 80), at(4)), None);
+        assert_eq!(p.checkout_at(&k("c", 80), at(4)), Some(30));
+        assert_eq!(p.checkout_at(&k("d", 80), at(4)), Some(40));
+
+        // Per-key cap first: a key at its cap gives up its own oldest and
+        // leaves the other keys alone.
+        p.release_at(k("x", 80), 1, at(5));
+        p.release_at(k("y", 80), 2, at(6));
+        p.release_at(k("y", 80), 3, at(7));
+        p.release_at(k("y", 80), 4, at(8));
+        assert_eq!(p.checkout_at(&k("x", 80), at(8)), Some(1));
+        assert_eq!(p.checkout_at(&k("y", 80), at(8)), Some(4));
+        assert_eq!(p.checkout_at(&k("y", 80), at(8)), Some(3));
+        assert_eq!(p.checkout_at(&k("y", 80), at(8)), None);
+
+        // Caps lowered while connections are parked: the next release
+        // brings the pool back under them.
+        configure(4, 8);
+        for i in 0..4u32 {
+            p.release_at(k("z", 80), i, at(9 + u64::from(i)));
+        }
+        configure(1, 1);
+        p.release_at(k("z", 80), 9, at(20));
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.checkout_at(&k("z", 80), at(20)), Some(9));
+        configure(DEFAULT_PER_KEY_CAP, DEFAULT_GLOBAL_CAP);
     }
 
     #[test]
