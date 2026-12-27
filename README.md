@@ -12,9 +12,8 @@ the `ssh` feature) and BitTorrent (the `bittorrent` feature); IDN host
 normalization uses [intl](https://crates.io/crates/intl). An HTTP-only build
 drops the lot with `--no-default-features`. With the default features the only
 extra is `libc` on unix — pure-Rust FFI *bindings*, no compiled C and no
-`*-sys`/cmake/bindgen. The opt-in `rustls-tls` backend is the exception: it
-pulls in `ring`, which compiles C and assembly (`tokio-rt` adds only pure-Rust
-crates such as `mio`/`socket2`).
+`*-sys`/cmake/bindgen (`tokio-rt` adds only pure-Rust crates such as
+`mio`/`socket2`).
 
 `rsurl` ships in three forms:
 
@@ -112,8 +111,8 @@ static/dynamic tables and Huffman decoder; advertises a non-zero
 `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (blocked-streams 0), applies the peer's
 encoder-stream inserts and resolves dynamic / post-base field-line refs, and
 acks sections on the decoder stream; the request encoder still emits literals
-only. Honors `--cacert` / `-k`. HTTP/3 always uses purecrypto's TLS (the QUIC
-stack is bound to it), regardless of the selected TLS backend.
+only. Honors `--cacert` / `-k`. HTTP/3 uses purecrypto's TLS (the QUIC stack
+is bound to it).
 
 Verified live end-to-end against `quic.nginx.org` and `www.google.com` (QUIC
 handshake completed, request sent, real `HTTP/3 200` + headers + body returned).
@@ -358,14 +357,12 @@ drifting. Dropping the `ssh` feature does not lower it.
 
 ### TLS backend
 
-`rsurl` ships with two interchangeable TLS backends, selected at compile
-time via Cargo features. The default is `purecrypto-tls`, which keeps the
-"pure-Rust, zero C deps" promise; opt in to `rustls-tls` with
-`cargo build --release --no-default-features --features rustls-tls` to use
-rustls 0.23 + `ring` instead. The public API across `rsurl::tls` is
-identical between backends, so consumer code does not change. HTTP/3
-always uses purecrypto's TLS regardless of this feature, because the QUIC
-stack it sits on is part of `purecrypto`.
+`rsurl` has one TLS backend: purecrypto's TLS stack, compiled under the
+`purecrypto-tls` Cargo feature. It is on by default and every native build
+needs it, so a `--no-default-features` build has to name it (the browser
+`wasm32` build, where the browser owns TLS, is the exception). It keeps the
+"pure-Rust, zero C deps" promise. HTTP/3 uses the same TLS stack, through
+purecrypto's QUIC.
 
 System CA bundle paths are searched, in order:
 `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,

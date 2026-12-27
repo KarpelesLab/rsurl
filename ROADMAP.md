@@ -16,7 +16,7 @@ invocations, keeping rsurl's defining constraints intact.
 - **curl-compatible CLI and exit codes.** Flags, semantics, and exit codes
   match curl unless explicitly noted.
 - **Security defaults stay strict.** Every new feature ships verified (full CI
-  gate: build, `clippy -D warnings`, fmt, doc, both TLS backends, tests).
+  gate: build, `clippy -D warnings`, fmt, doc, every feature configuration, tests).
 
 ## Progress log
 
@@ -39,12 +39,10 @@ Delivered on `feature/pluggable-network` (all CI-gate-clean):
 - **M2 (TLS)**: `--tlsv1.x` / `--tls-max` version pinning, **client certs /
   mTLS** (`-E/--cert`, `--key`, `--pass`, `--cert-type`/`--key-type` — incl.
   encrypted Ed25519/ECDSA/RSA keys), **public-key pinning** (`--pinnedpubkey
-  sha256//…`, hashing the cert's on-wire SPKI), and **`--capath`** on both
-  backends. On the default purecrypto-tls backend: **`--crlfile`** (CRL
-  revocation) and **`--ciphers`/`--tls13-ciphers`** (cipher-suite restriction);
-  the rustls-tls backend errors clearly for those two. `--cert-status` (rsurl
-  requests no OCSP staple) is the only documented-unsupported TLS knob —
-  accept-and-error, never silently ignored.
+  sha256//…`, hashing the cert's on-wire SPKI), **`--capath`**, **`--crlfile`**
+  (CRL revocation) and **`--ciphers`/`--tls13-ciphers`** (cipher-suite
+  restriction). `--cert-status` (rsurl requests no OCSP staple) is the only
+  documented-unsupported TLS knob — accept-and-error, never silently ignored.
 - **M9 (new protocols, partial)**: **SMTP/SMTPS** (EHLO/STARTTLS/AUTH/MAIL/RCPT/
   DATA via `--mail-from`/`--mail-rcpt`) and **TELNET** (IAC-stripping). New
   schemes: `smtp`(25)/`smtps`(465)/`telnet`(23).
@@ -152,31 +150,26 @@ abort, `-C -` auto-resume, streamed `-T` uploads. **Effort: XL.**
 
 ## Milestone 2 — TLS completeness
 
-Implemented across **both** TLS backends (`purecrypto-tls` default + `rustls-tls`).
+Implemented on the purecrypto TLS backend (`purecrypto-tls`, the only one).
 
 - **Client certificates / mTLS** ✅ `-E/--cert <file[:password]>`, `--key`,
   `--pass`, `--cert-type <PEM|DER>`, `--key-type <PEM|DER>`. The cert may embed
   the key (one file) or carry it separately via `--key`; `-E cert:secret` or
   `--pass` supply the key passphrase. Key parsing covers Ed25519 (PKCS#8),
   ECDSA (SEC1/PKCS#8), and RSA (PKCS#1/PKCS#8), plus **encrypted PKCS#8 for all
-  three** on the purecrypto backend (purecrypto 0.6.5 added the encrypted-ECDSA
-  loader). (rustls backend: `rustls-pemfile` cannot decrypt keys, so an
-  encrypted key errors clearly there.)
+  three** (purecrypto 0.6.5 added the encrypted-ECDSA loader).
 - **Public-key pinning** ✅ `--pinnedpubkey sha256//BASE64[;sha256//...]`:
   after the handshake, SHA-256 of the leaf cert's DER SPKI must match a pin or
   the connection fails (`Error::BadResponse` "pinned public key …"). The bare
   `<file>` pin form and non-`sha256//` algorithms are rejected, not ignored.
 - **Trust store** ✅ `--cacert <file>` (replaces system roots) and `--capath
   <dir>` (adds every CA in the directory on top of the chosen base roots).
-- **Version control** ✅ `--tlsv1.0/1.1/1.2/1.3`, `--tls-max` (both backends).
+- **Version control** ✅ `--tlsv1.0/1.1/1.2/1.3`, `--tls-max`.
 
 - **Cipher restriction** ✅ `--ciphers` (TLS≤1.2 OpenSSL/IANA names) and
-  `--tls13-ciphers` (IANA `TLS_*`) → `ConfigBuilder::cipher_suites` on the
-  purecrypto-tls backend (purecrypto 0.6.5). Unknown/unsupported names error.
-- **CRL revocation** ✅ `--crlfile <file>` → `ConfigBuilder::crls` on the
-  purecrypto-tls backend. The rustls-tls backend returns a clear error for both
-  `--crlfile` and `--ciphers` (those builder paths aren't wired there) rather
-  than silently skipping revocation / a suite restriction.
+  `--tls13-ciphers` (IANA `TLS_*`) → `ConfigBuilder::cipher_suites`
+  (purecrypto 0.6.5). Unknown/unsupported names error.
+- **CRL revocation** ✅ `--crlfile <file>` → `ConfigBuilder::crls`.
 
 **Documented-unsupported (accept-and-error, never silently ignore):**
 `--cert-status` (OCSP must-staple) — rsurl neither requests nor requires a
