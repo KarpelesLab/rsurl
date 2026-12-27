@@ -684,6 +684,39 @@ struct RsEngine {
     conn: ClientConnection,
     write_sock: Box<dyn crate::net::NetStream>,
     dirty_eof: bool,
+    /// Wire bytes read from the socket that the engine has not taken yet. It
+    /// is fed only while it holds no undelivered plaintext (it refuses input
+    /// once its plaintext buffer is full), so what one socket read brought
+    /// beyond that waits here for the plaintext to be read out.
+    pending_wire: Vec<u8>,
+}
+
+impl RsEngine {
+    /// Feed stashed wire bytes to the engine until it has plaintext to hand
+    /// out or has taken them all.
+    fn feed_pending(&mut self) -> io::Result<()> {
+        let mut taken = 0;
+        while taken < self.pending_wire.len() {
+            let mut src: &[u8] = &self.pending_wire[taken..];
+            let used = self.conn.read_tls(&mut src)?;
+            if used == 0 {
+                break;
+            }
+            taken += used;
+            let state = self
+                .conn
+                .process_new_packets()
+                .map_err(|e| io::Error::other(format!("tls: {e}")))?;
+            if state.plaintext_bytes_to_read() > 0 {
+                break;
+            }
+        }
+        if taken == 0 && !self.pending_wire.is_empty() {
+            return Err(io::Error::other("tls: engine refused input"));
+        }
+        self.pending_wire.drain(..taken);
+        Ok(())
+    }
 }
 
 impl TlsStream<Box<dyn crate::net::NetStream>> {
@@ -696,6 +729,7 @@ impl TlsStream<Box<dyn crate::net::NetStream>> {
                 conn: self.conn,
                 write_sock: self.sock,
                 dirty_eof: self.dirty_eof,
+                pending_wire: Vec::new(),
             }),
             read_sock: std::sync::Mutex::new(read_sock),
         }
@@ -723,6 +757,12 @@ impl TlsConn {
                     }
                     Err(err) => return Err(err),
                 }
+                // No plaintext left: the engine can take more of what an
+                // earlier socket read brought, before the socket is read again.
+                if !e.pending_wire.is_empty() {
+                    e.feed_pending()?;
+                    continue;
+                }
                 let RsEngine {
                     conn, write_sock, ..
                 } = &mut *e;
@@ -749,16 +789,8 @@ impl TlsConn {
                     Err(err) => Err(err),
                 };
             }
-            let mut src: &[u8] = &buf[..n];
-            let RsEngine { conn, .. } = &mut *e;
-            while !src.is_empty() {
-                let used = conn.read_tls(&mut src)?;
-                if used == 0 {
-                    break;
-                }
-                conn.process_new_packets()
-                    .map_err(|e| io::Error::other(format!("tls: {e}")))?;
-            }
+            e.pending_wire.extend_from_slice(&buf[..n]);
+            e.feed_pending()?;
         }
     }
 
