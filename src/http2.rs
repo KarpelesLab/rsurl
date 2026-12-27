@@ -7,19 +7,23 @@
 //!
 //! Scope of this implementation:
 //!
-//! - Multiplexed streams within one connection (RFC 9113 §5.1). A single
-//!   `Connection` carries many streams, and `send()` reuses a pooled
-//!   `Connection` across calls: a process-wide pool keyed on
-//!   `(scheme, host, port)` parks idle post-handshake connections so a
-//!   follow-up request to the same authority skips the TCP + TLS + h2-preface
-//!   handshake and simply opens the next odd stream id (1, 3, 5, …) on the warm
-//!   connection. The single-request `send()` path drives one request at a time
-//!   over a pooled connection (sequential reuse). For TRUE concurrency,
-//!   `send_multiplexed()` issues a batch of requests to one origin over a
-//!   single connection, opening up to `SETTINGS_MAX_CONCURRENT_STREAMS` streams
-//!   at once, sending their bodies non-blockingly (no head-of-line stall across
-//!   streams), and demultiplexing the interleaved responses from one frame
-//!   loop. See `run_multiplexed` / `pump_pending_sends`.
+//! - Multiplexed streams within one connection (RFC 9113 §5.1). A
+//!   process-wide pool keyed on `(scheme, host, port)` holds one shared
+//!   connection per origin (more only when the peer's
+//!   `SETTINGS_MAX_CONCURRENT_STREAMS` is reached), so a request to an origin
+//!   already connected to skips the TCP + TLS + h2-preface handshake and
+//!   simply opens the next odd stream id (1, 3, 5, …). Requests from different
+//!   threads are in flight on that connection at the same time, whichever
+//!   entry point they came through: a buffered `send()`, a `send_to()` writing
+//!   to a sink, or a body being read incrementally (`open_reader`, behind
+//!   `Request::send_reader`). A connection has one reader thread that
+//!   demultiplexes frames to the streams; see the "Shared connections"
+//!   section. `send_multiplexed()` issues a batch of requests over that same
+//!   connection from one thread, opening up to
+//!   `SETTINGS_MAX_CONCURRENT_STREAMS` streams at once and sending their
+//!   bodies non-blockingly (no head-of-line stall across streams). A request
+//!   that may not share a connection (non-default TLS posture, proxy, dial
+//!   override) gets one of its own, driven by the calling thread.
 //! - ALPN is offered as `h2`. If the server does not select it, we still
 //!   attempt the HTTP/2 preface (a server that didn't agree will close us
 //!   or respond with a GOAWAY, which we surface as `BadResponse`).
@@ -43,18 +47,22 @@
 //!   peer's WINDOW_UPDATE frames when a body outruns the window, and we honour
 //!   `SETTINGS_INITIAL_WINDOW_SIZE` — including the §6.9.2 retroactive delta
 //!   applied to open streams when the peer changes it mid-connection. On
-//!   receive we bill inbound DATA against both windows and replenish the
-//!   peer's allowance with WINDOW_UPDATE as the client consumes it (tied to
-//!   actual consumption, not unconditional), while the `MAX_RESPONSE_BYTES`
-//!   cap still bounds total memory. Window overflow past 2^31-1 and
+//!   receive we bill inbound DATA against both windows. The connection window
+//!   is granted back as DATA is received; a stream's window as its body is
+//!   consumed — on receipt for a buffered response (bounded by the
+//!   `MAX_RESPONSE_BYTES` cap), and only as the caller takes the bytes for a
+//!   body read incrementally, so an unread body holds at most one stream
+//!   window in memory and stalls no other stream. Window overflow past 2^31-1 and
 //!   zero-increment WINDOW_UPDATEs are rejected per §6.9.1.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::net::NetStream;
 use crate::tls::TlsStream;
 use crate::{Request, Response};
 
@@ -151,6 +159,14 @@ const MAX_PING_FRAMES: u32 = 2_000;
 /// number of streams, an attacker controlling the server can spray RST_STREAM
 /// to churn our state. A legitimate server resets at most a few of our streams.
 const MAX_RST_STREAM_FRAMES: u32 = 2_000;
+
+/// The period the flood budgets above are counted over. A connection now
+/// lives for as long as the pool keeps it — hours, with a long-lived stream on
+/// it — and a server that pings every few seconds must not use up a lifetime
+/// allowance. Once a budget is exhausted, the counters start over if the
+/// current period is older than this; a real flood exhausts one within the
+/// period (in practice within milliseconds) and is still refused.
+const FLOOD_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Upper bound on interim (1xx) response heads per stream. Each costs an HPACK
 /// decode and counts as "progress" for the no-progress guard, so without a cap
@@ -425,6 +441,9 @@ impl ConnRecvWindow {
 struct StreamRecvWindow {
     available: i64,
     initial: i64,
+    /// Bytes the application has taken out of a queued stream's buffer that
+    /// have not been granted back to the peer yet (see [`Self::credit`]).
+    pending_credit: i64,
 }
 
 impl StreamRecvWindow {
@@ -434,7 +453,25 @@ impl StreamRecvWindow {
         StreamRecvWindow {
             available: initial,
             initial,
+            pending_credit: 0,
         }
+    }
+
+    /// Record that the application consumed `n` buffered bytes of a queued
+    /// stream (see `Stream::queue_mode`) and return the `WINDOW_UPDATE`
+    /// increment to send, if one is due. The grant is batched until half the
+    /// window has been consumed, so a reader taking small chunks does not emit
+    /// a frame per chunk; what was received but not yet consumed is never
+    /// granted, which is what bounds the stream's buffer to one window.
+    fn credit(&mut self, n: usize) -> Option<u32> {
+        self.pending_credit += n as i64;
+        if self.pending_credit < (self.initial / 2).max(1) {
+            return None;
+        }
+        let inc = self.pending_credit;
+        self.pending_credit = 0;
+        self.available += inc;
+        Some(inc as u32)
     }
 
     fn consume(&mut self, n: usize) {
@@ -1685,6 +1722,15 @@ struct Stream {
     /// The header block being accumulated arrived on an already-closed
     /// stream: decode it (to keep HPACK in sync) but ignore its content.
     discard_headers: bool,
+    /// The response body is handed to a consumer as it arrives (a stream on a
+    /// shared connection read through `StreamHandle::next_chunk`): DATA
+    /// payloads go to `queue` instead of `body`, and the stream's receive
+    /// window is granted back as the consumer takes them, not on receipt.
+    queue_mode: bool,
+    /// Received DATA payloads not yet taken by the consumer (`queue_mode`).
+    /// Never holds more than one receive window: the peer may not send past
+    /// the window, and the window only reopens as chunks are taken.
+    queue: VecDeque<Vec<u8>>,
 }
 
 /// A request body that is being streamed out across multiple `pump`
@@ -1716,6 +1762,8 @@ impl Stream {
             refused: false,
             rx_any: false,
             discard_headers: false,
+            queue_mode: false,
+            queue: VecDeque::new(),
         }
     }
 
@@ -1810,6 +1858,15 @@ struct Connection<S: Read + Write> {
     /// Applied to a response only on the fresh-dial path (pooled reuse leaves
     /// these phases unset, matching curl's reuse semantics).
     dial_timing: crate::http::Timing,
+    /// Set by a handler that returns `Err` for a failure scoped to one stream
+    /// (the peer's RST_STREAM, or a stream error we answered with one): the id
+    /// of that stream. Cleared before each dispatch. `None` after an `Err`
+    /// means the error is fatal to the whole connection.
+    stream_err: Option<u32>,
+    /// Header-block fragments of a HEADERS frame for a stream we have already
+    /// closed and forgotten, waiting for their CONTINUATION. The block is
+    /// decoded (HPACK is connection state) and its content dropped.
+    orphan_headers: Option<Vec<u8>>,
 }
 
 /// Per-connection budget counters that bound hostile-peer frame floods. See the
@@ -1826,6 +1883,9 @@ struct FloodBudget {
     ping: u32,
     /// Total RST_STREAM frames received; aborts at `MAX_RST_STREAM_FRAMES`.
     rst_stream: u32,
+    /// When the current counting period began (see [`FLOOD_PERIOD`]); `None`
+    /// until the first counted frame.
+    period_start: Option<std::time::Instant>,
 }
 
 impl FloodBudget {
@@ -1838,10 +1898,13 @@ impl FloodBudget {
     /// the peer resets *our* in-flight streams. Only variants that cost us a
     /// reply or churn stream state are counted; ACKs and benign types are free.
     fn record_control_frame(&mut self, typ: u8, flags: u8) -> Result<()> {
+        if matches!(typ, F_SETTINGS | F_PING | F_RST_STREAM) {
+            self.begin_period();
+        }
         match typ {
             F_SETTINGS if flags & FLAG_ACK == 0 => {
                 self.settings += 1;
-                if self.settings > MAX_SETTINGS_FRAMES {
+                if self.settings > MAX_SETTINGS_FRAMES && self.exhausted() {
                     return Err(Error::BadResponse(format!(
                         "http2: peer sent {} SETTINGS frames (flood)",
                         self.settings
@@ -1850,7 +1913,7 @@ impl FloodBudget {
             }
             F_PING if flags & FLAG_ACK == 0 => {
                 self.ping += 1;
-                if self.ping > MAX_PING_FRAMES {
+                if self.ping > MAX_PING_FRAMES && self.exhausted() {
                     return Err(Error::BadResponse(format!(
                         "http2: peer sent {} PING frames (flood)",
                         self.ping
@@ -1859,7 +1922,7 @@ impl FloodBudget {
             }
             F_RST_STREAM => {
                 self.rst_stream += 1;
-                if self.rst_stream > MAX_RST_STREAM_FRAMES {
+                if self.rst_stream > MAX_RST_STREAM_FRAMES && self.exhausted() {
                     return Err(Error::BadResponse(format!(
                         "http2: peer sent {} RST_STREAM frames (Rapid-Reset flood)",
                         self.rst_stream
@@ -1869,6 +1932,33 @@ impl FloodBudget {
             _ => {}
         }
         Ok(())
+    }
+
+    /// A counter just went over its ceiling: is that a flood? Yes if it
+    /// happened within one [`FLOOD_PERIOD`]. Otherwise the frames were spread
+    /// over a long-lived connection's life; every counter starts over (the
+    /// frame that tripped the check counts as the first of the new period) and
+    /// the answer is no.
+    fn exhausted(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        match self.period_start {
+            Some(t) if now.duration_since(t) < FLOOD_PERIOD => true,
+            Some(_) => {
+                *self = FloodBudget {
+                    period_start: Some(now),
+                    ..FloodBudget::default()
+                };
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// Start the counting period at the first counted frame.
+    fn begin_period(&mut self) {
+        if self.period_start.is_none() {
+            self.period_start = Some(std::time::Instant::now());
+        }
     }
 
     /// No-progress spin guard. `made_progress` is whether the just-dispatched
@@ -1881,8 +1971,9 @@ impl FloodBudget {
         if made_progress {
             self.no_progress = 0;
         } else {
+            self.begin_period();
             self.no_progress += 1;
-            if self.no_progress > MAX_NO_PROGRESS_FRAMES {
+            if self.no_progress > MAX_NO_PROGRESS_FRAMES && self.exhausted() {
                 return Err(Error::BadResponse(format!(
                     "http2: peer sent {} consecutive frames with no forward progress (flood)",
                     self.no_progress
@@ -1954,6 +2045,8 @@ impl<S: Read + Write> Connection<S> {
             made_progress: false,
             tls_info: None,
             dial_timing: crate::http::Timing::default(),
+            stream_err: None,
+            orphan_headers: None,
         })
     }
 
@@ -1965,32 +2058,22 @@ impl<S: Read + Write> Connection<S> {
         (self.peer.max_frame_size as usize).min(MAX_FRAME_PAYLOAD)
     }
 
-    /// Cheap, no-I/O check that this connection is structurally safe to hand
-    /// out from the pool for another request:
-    ///
-    /// - we have not received a GOAWAY (or, if we did, we still have at least
-    ///   one in-flight stream — but for pooling purposes we treat *any*
-    ///   GOAWAY as "do not pool"); and
-    /// - there are no streams left from a previous request (a checked-out
-    ///   conn with non-empty `streams` means the previous user crashed mid-
-    ///   request and left state behind; we cannot trust the wire position).
+    /// Cheap, no-I/O check that another stream may be opened on this
+    /// connection: no GOAWAY has been received (any GOAWAY means "no new
+    /// requests here") and the stream-id space is not used up.
     ///
     /// We deliberately do NOT probe the socket. If the peer closed silently,
-    /// the next read/write will surface that as an I/O error and the caller
-    /// drops the conn instead of re-pooling it.
+    /// the next read/write surfaces that as an I/O error.
+    fn accepts_new_streams(&self) -> bool {
+        self.goaway_received.is_none() && self.next_stream_id < 0x8000_0000
+    }
+
+    /// [`accepts_new_streams`](Self::accepts_new_streams), with nothing left
+    /// over from an earlier request: the state a connection driven by one
+    /// request at a time must be in between requests.
+    #[cfg(test)]
     fn is_usable(&self) -> bool {
-        if self.goaway_received.is_some() {
-            return false;
-        }
-        if !self.streams.is_empty() {
-            return false;
-        }
-        // Defensive: if we somehow exhausted the stream-id space, the next
-        // open_stream would error — don't bother handing this conn back.
-        if self.next_stream_id >= 0x8000_0000 {
-            return false;
-        }
-        true
+        self.accepts_new_streams() && self.streams.is_empty()
     }
 
     /// Drop every stream that has reached a terminal state from `self.streams`.
@@ -2264,13 +2347,13 @@ impl<S: Read + Write> Connection<S> {
     }
 
     // -----------------------------------------------------------------------
-    // Concurrent multiplexing driver.
+    // Building blocks of the multiplexed batch driver.
     //
     // The single-stream path above (`send_request_on` + `drive_until_stream_done`)
-    // blocks on one stream at a time. The methods below instead keep many
-    // streams in flight on ONE connection and drive them all from a single
-    // frame loop, so a slow body on one stream cannot stall the others
-    // (no head-of-line blocking on send).
+    // blocks on one stream at a time. The methods below let one caller keep
+    // many streams in flight on ONE connection, so a slow body on one stream
+    // cannot stall the others (no head-of-line blocking on send). They are
+    // driven by `run_shared_multiplexed`.
     // -----------------------------------------------------------------------
 
     /// Write the HEADERS (+ CONTINUATION) frames for `req` on `stream_id` and
@@ -2302,14 +2385,16 @@ impl<S: Read + Write> Connection<S> {
     /// makes whatever forward progress the windows permit and returns; it never
     /// waits on a WINDOW_UPDATE. When a stream's body is fully flushed its
     /// `pending_body` is cleared and END_STREAM is emitted on the final DATA
-    /// frame. Returns whether any byte was written (so the caller knows to
-    /// flush the transport).
+    /// frame. Stops once `max_bytes` of DATA have been written in this call,
+    /// so a caller that buffers the output can bound it. Returns whether any
+    /// byte was written.
     ///
     /// Streams are visited in ascending id order for deterministic, fair-ish
     /// scheduling (lower ids — issued first — drain first), and to keep the
     /// `-v` trace stable across runs.
-    fn pump_pending_sends(&mut self, trace: &mut dyn Write) -> Result<bool> {
+    fn pump_pending_sends(&mut self, max_bytes: usize, trace: &mut dyn Write) -> Result<bool> {
         let mut wrote = false;
+        let mut written = 0usize;
         let max_frame_size = self.send_frame_limit();
         // Snapshot the ids with work to do so we don't borrow `self.streams`
         // while mutating it inside the loop.
@@ -2329,6 +2414,9 @@ impl<S: Read + Write> Connection<S> {
                 continue;
             }
             loop {
+                if written >= max_bytes {
+                    return Ok(wrote);
+                }
                 // Recompute the budget each iteration — the conn window is
                 // shared, so an earlier stream's writes shrink it for later
                 // ones within this same pass.
@@ -2359,6 +2447,7 @@ impl<S: Read + Write> Connection<S> {
                 s.state = s.state.send_data(is_last)?;
                 let pb = s.pending_body.as_mut().unwrap();
                 pb.sent += n;
+                written += n;
                 wrote = true;
                 if is_last {
                     s.pending_body = None;
@@ -2368,164 +2457,6 @@ impl<S: Read + Write> Connection<S> {
             }
         }
         Ok(wrote)
-    }
-
-    /// Run `reqs` concurrently over this single connection, returning one
-    /// result per request, in the same order as `reqs`.
-    ///
-    /// Design:
-    /// - Open a stream per request up to the peer's `SETTINGS_MAX_CONCURRENT_STREAMS`,
-    ///   queueing the rest. Each opened stream writes its HEADERS immediately;
-    ///   request bodies are staged and streamed out non-blockingly.
-    /// - A SINGLE frame loop alternates between pumping outbound body DATA
-    ///   (whatever the windows allow, across all streams) and reading one
-    ///   inbound frame, dispatching it to its stream by id. As each in-flight
-    ///   stream completes, the next queued request is started, keeping at most
-    ///   `MAX_CONCURRENT_STREAMS` streams open.
-    /// - Demultiplexing: every request gets its own `Response`. A single
-    ///   stream's RST_STREAM (or per-stream protocol error) fails ONLY that
-    ///   request; the others keep running. A connection-level failure
-    ///   (transport error, conn-level protocol error) fails all not-yet-
-    ///   completed requests. On GOAWAY, streams with id above the peer's
-    ///   advertised last-stream-id are failed while lower ones finish, and no
-    ///   queued request is started beyond the GOAWAY boundary.
-    ///
-    /// The single-request `send` / `run_one_request` path is untouched; this is
-    /// purely additive.
-    fn run_multiplexed(
-        &mut self,
-        reqs: &[Request],
-        trace: &mut dyn Write,
-    ) -> Vec<Result<Response>> {
-        let n = reqs.len();
-        // Per-request slot: `None` while in flight or queued, `Some` once a
-        // terminal result (Ok response / Err) is known.
-        let mut results: Vec<Option<Result<Response>>> = (0..n).map(|_| None).collect();
-        // Map live stream id -> request index, so a completed/failed stream
-        // routes its outcome back to the right slot.
-        let mut id_to_idx: HashMap<u32, usize> = HashMap::new();
-        // Indices not yet started, in order. We start them as slots free up.
-        let mut queue: VecDeque<usize> = (0..n).collect();
-
-        // Prime: start as many as the concurrency limit allows.
-        self.start_queued(&mut queue, &mut id_to_idx, &mut results, reqs, trace);
-        // Flush the HEADERS we just wrote, plus any body bytes we can send.
-        if let Err(e) = self.flush_pending(trace) {
-            // A write failure here is connection-fatal: fail everything
-            // still outstanding and bail.
-            self.fail_all_outstanding(&id_to_idx, &mut results, &queue, &e);
-            return collect_results(results);
-        }
-
-        // Single frame loop: keep going until every request has a result.
-        while results.iter().any(Option::is_none) {
-            // If nothing is in flight but the queue is non-empty, we couldn't
-            // open any stream (e.g. all blocked by GOAWAY) — drain the queue
-            // as failures to avoid spinning forever.
-            if id_to_idx.is_empty() {
-                if queue.is_empty() {
-                    break;
-                }
-                // Try once more to start queued work; if still nothing opens,
-                // fail the rest.
-                self.start_queued(&mut queue, &mut id_to_idx, &mut results, reqs, trace);
-                if id_to_idx.is_empty() {
-                    while let Some(idx) = queue.pop_front() {
-                        if results[idx].is_none() {
-                            results[idx] = Some(Err(Error::BadResponse(
-                                "no usable stream to issue request (GOAWAY?)".into(),
-                            )));
-                        }
-                    }
-                    break;
-                }
-                if self.flush_pending(trace).is_err() {
-                    break;
-                }
-            }
-
-            // Read and dispatch one inbound frame.
-            let outcome = match self.read_and_dispatch(None) {
-                Ok(o) => o,
-                Err(e) => {
-                    // Distinguish a per-stream RST (carried as BadResponse from
-                    // `process_rst`) from a connection-fatal error. `process_rst`
-                    // sets the offending stream to Closed before returning Err,
-                    // so we can detect a single closed-but-unfinished stream and
-                    // fail just that request, then keep the loop running.
-                    if let Some(idx) = self.take_stream_error(&mut id_to_idx) {
-                        results[idx] = Some(Err(e));
-                        // After a per-stream error a slot may have freed up.
-                        self.start_queued(&mut queue, &mut id_to_idx, &mut results, reqs, trace);
-                        if let Err(fe) = self.flush_pending(trace) {
-                            self.fail_all_outstanding(&id_to_idx, &mut results, &queue, &fe);
-                            break;
-                        }
-                        continue;
-                    }
-                    // Connection-fatal: fail everything still outstanding.
-                    self.fail_all_outstanding(&id_to_idx, &mut results, &queue, &e);
-                    break;
-                }
-            };
-
-            // GOAWAY may have doomed some high-id streams (state forced to
-            // Closed by `process_conn_frame`). Reap any that the peer abandoned.
-            if self.goaway_received.is_some() {
-                self.fail_goaway_doomed(&mut id_to_idx, &mut results);
-            }
-
-            if let DispatchOutcome::Done(done_id) = outcome {
-                if let Some(idx) = id_to_idx.remove(&done_id) {
-                    let stream = self
-                        .streams
-                        .remove(&done_id)
-                        .expect("Done stream must still be registered");
-                    if stream.pending_body.is_some() {
-                        // Complete response before our body was fully sent
-                        // (§8.1): stop sending the rest with
-                        // RST_STREAM(NO_ERROR); the response stands.
-                        let _ = write_frame_parts(
-                            &mut self.tls,
-                            F_RST_STREAM,
-                            0,
-                            done_id,
-                            &ERR_NO_ERROR.to_be_bytes(),
-                        );
-                    }
-                    let mut built = build_response_from_stream_labelled(
-                        stream,
-                        Some(done_id),
-                        reqs[idx].decompress,
-                        trace,
-                    );
-                    if let Ok(resp) = &mut built {
-                        resp.tls = self.tls_info.clone();
-                    }
-                    results[idx] = Some(built);
-                    // A slot freed up — start the next queued request.
-                    self.start_queued(&mut queue, &mut id_to_idx, &mut results, reqs, trace);
-                }
-            }
-
-            // Make outbound progress on every loop turn: a WINDOW_UPDATE we
-            // just processed may have unblocked a stalled body.
-            if self.flush_pending(trace).is_err() {
-                let e = Error::BadResponse("write error pumping multiplexed sends".into());
-                self.fail_all_outstanding(&id_to_idx, &mut results, &queue, &e);
-                break;
-            }
-        }
-
-        self.prune_completed_streams();
-        collect_results(results)
-    }
-
-    /// Pump pending sends and flush the transport. Small wrapper so the loop
-    /// reads cleanly.
-    fn flush_pending(&mut self, trace: &mut dyn Write) -> Result<()> {
-        self.pump_pending_sends(trace)?;
-        self.tls.flush().map_err(Error::Io)
     }
 
     /// Start queued requests until we hit the concurrency limit or run out.
@@ -2567,81 +2498,6 @@ impl<S: Read + Write> Connection<S> {
                 continue;
             }
             id_to_idx.insert(id, idx);
-        }
-    }
-
-    /// On a dispatch error, if exactly one open stream was just forced to
-    /// `Closed` (the RST_STREAM target) and it has no complete response, treat
-    /// the error as scoped to that one stream: return its request index and
-    /// drop it from the live map. Returns `None` if the error is not cleanly
-    /// attributable to a single stream (caller treats it as connection-fatal).
-    fn take_stream_error(&mut self, id_to_idx: &mut HashMap<u32, usize>) -> Option<usize> {
-        let mut culprit: Option<u32> = None;
-        for (&id, s) in self.streams.iter() {
-            if !id_to_idx.contains_key(&id) {
-                continue;
-            }
-            if s.state == StreamState::Closed && !s.response_complete() {
-                if culprit.is_some() {
-                    // More than one candidate — ambiguous, treat as fatal.
-                    return None;
-                }
-                culprit = Some(id);
-            }
-        }
-        let id = culprit?;
-        let idx = id_to_idx.remove(&id)?;
-        self.streams.remove(&id);
-        Some(idx)
-    }
-
-    /// After a GOAWAY, any in-flight stream with id above the peer's
-    /// last-stream-id is abandoned: `process_conn_frame` already forced its
-    /// state to `Closed`. Fail the matching requests and drop those streams,
-    /// but only when they have no complete response of their own.
-    fn fail_goaway_doomed(
-        &mut self,
-        id_to_idx: &mut HashMap<u32, usize>,
-        results: &mut [Option<Result<Response>>],
-    ) {
-        let Some(last) = self.goaway_received else {
-            return;
-        };
-        let doomed: Vec<u32> = id_to_idx
-            .keys()
-            .copied()
-            .filter(|id| {
-                // Don't clobber a stream that actually completed.
-                *id > last
-                    && !self
-                        .streams
-                        .get(id)
-                        .is_some_and(|s| s.end_stream_recv && s.response_headers.is_some())
-            })
-            .collect();
-        for id in doomed {
-            if let Some(idx) = id_to_idx.remove(&id) {
-                self.streams.remove(&id);
-                results[idx] = Some(Err(Error::BadResponse(format!(
-                    "stream {id} abandoned by GOAWAY (last-stream-id={last})"
-                ))));
-            }
-        }
-    }
-
-    /// Fail every request that has no result yet: all in-flight streams plus
-    /// everything still queued. Used when the connection itself is lost.
-    fn fail_all_outstanding(
-        &self,
-        id_to_idx: &HashMap<u32, usize>,
-        results: &mut [Option<Result<Response>>],
-        queue: &VecDeque<usize>,
-        err: &Error,
-    ) {
-        for &idx in id_to_idx.values().chain(queue) {
-            if results[idx].is_none() {
-                results[idx] = Some(Err(clone_error(err)));
-            }
         }
     }
 
@@ -2693,6 +2549,7 @@ impl<S: Read + Write> Connection<S> {
         // counts. The no-progress streak is judged only on a successful
         // dispatch (an error already aborts, or is handled per-stream upstream).
         self.made_progress = false;
+        self.stream_err = None;
         let outcome = if frame.stream_id == 0 {
             self.process_conn_frame(frame)
         } else {
@@ -2906,6 +2763,25 @@ impl<S: Read + Write> Connection<S> {
         // Server push: a HEADERS on a stream we never opened with an even id
         // (or a higher odd id from the peer) violates ENABLE_PUSH=0.
         let Some(s) = self.streams.get(&stream_id) else {
+            // A stream we opened and have since closed and forgotten (reset
+            // by us while the peer's HEADERS were in flight, or reaped after
+            // its response): RFC 9113 §5.1 lets us ignore the frame, but the
+            // block must still be decoded, since HPACK state is shared by the
+            // whole connection (RFC 7541 §2.2).
+            if stream_id % 2 == 1 && stream_id < self.next_stream_id {
+                if end_headers {
+                    let _ = self.decoder.decode_block(frag)?;
+                } else {
+                    if frag.len() > MAX_HEADERS_BUF {
+                        return Err(Error::BadResponse(
+                            "header block exceeds size limit (CONTINUATION flood?)".into(),
+                        ));
+                    }
+                    self.orphan_headers = Some(frag.to_vec());
+                    self.expecting_continuation = Some(stream_id);
+                }
+                return Ok(DispatchOutcome::Continue);
+            }
             return Err(Error::BadResponse(format!(
                 "HEADERS on unknown stream {stream_id} (server push disabled)"
             )));
@@ -2995,6 +2871,7 @@ impl<S: Read + Write> Connection<S> {
             s.state = StreamState::Closed;
             s.response_headers = None;
         }
+        self.stream_err = Some(stream_id);
         // Best-effort: the error is reported regardless of the write.
         if write_frame_parts(
             &mut self.tls,
@@ -3112,11 +2989,27 @@ impl<S: Read + Write> Connection<S> {
                 )));
             }
         }
+        let end_headers = frame.flags & FLAG_END_HEADERS != 0;
+        if let Some(buf) = self.orphan_headers.as_mut() {
+            // Continuation of a block for a forgotten stream (see
+            // `process_headers`): accumulate, decode at the end, drop.
+            if buf.len().saturating_add(frame.payload.len()) > MAX_HEADERS_BUF {
+                return Err(Error::BadResponse(
+                    "header block exceeds size limit (CONTINUATION flood?)".into(),
+                ));
+            }
+            buf.extend_from_slice(&frame.payload);
+            if end_headers {
+                let block = self.orphan_headers.take().unwrap_or_default();
+                self.expecting_continuation = None;
+                let _ = self.decoder.decode_block(&block)?;
+            }
+            return Ok(DispatchOutcome::Continue);
+        }
         let s = self.streams.get_mut(&stream_id).ok_or_else(|| {
             Error::BadResponse(format!("CONTINUATION on unknown stream {stream_id}"))
         })?;
         s.push_header_fragment(&frame.payload)?;
-        let end_headers = frame.flags & FLAG_END_HEADERS != 0;
         if end_headers {
             let block = std::mem::take(&mut s.headers_buf);
             let discard = std::mem::take(&mut s.discard_headers);
@@ -3213,16 +3106,18 @@ impl<S: Read + Write> Connection<S> {
             h.iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
         });
-        let to_sink = sink.is_some() && !encoded && s.body.is_empty();
+        let to_queue = s.queue_mode;
+        let to_sink = !to_queue && sink.is_some() && !encoded && s.body.is_empty();
         // Cumulative body cap for the *buffered* path. HTTP/2 flow control
         // auto-replenishes (see the `replenish()` calls below), so it never
         // stops a server that streams DATA forever — only an absolute ceiling
         // does. Streamed-to-disk bytes aren't held in memory, so they are
         // bounded by the sink (e.g. `--max-filesize`), like curl `-o`.
-        if !to_sink && s.body.len().saturating_add(payload.len()) > MAX_RESPONSE_BYTES {
-            return Err(Error::BadResponse(
-                "response body exceeds size limit".into(),
-            ));
+        // A queued stream needs no cap either: its buffer is bounded by the
+        // receive window, which only reopens as the consumer takes bytes.
+        if !to_sink && !to_queue && s.body.len().saturating_add(payload.len()) > MAX_RESPONSE_BYTES
+        {
+            return Err(self.stream_error(stream_id, "response body exceeds size limit".into()));
         }
         // A real body byte landed: this frame made forward progress, so it
         // resets the no-progress flood counter. An empty DATA frame appends
@@ -3230,7 +3125,12 @@ impl<S: Read + Write> Connection<S> {
         // the empty-DATA spin we are guarding against. (Recorded after the
         // `s` borrow ends, below.)
         let appended_body = !payload.is_empty();
-        if to_sink {
+        if to_queue {
+            if !payload.is_empty() {
+                s.queue.push_back(payload.to_vec());
+            }
+            s.streamed_len += payload.len() as u64;
+        } else if to_sink {
             if let Some(w) = sink {
                 w.write_all(payload)?;
             }
@@ -3238,6 +3138,9 @@ impl<S: Read + Write> Connection<S> {
         } else {
             s.body.extend_from_slice(payload);
         }
+        // Padding (and its length octet) is flow-controlled but never reaches
+        // the consumer of a queued stream, so it is granted back right here.
+        let overhead = frame_bytes - payload.len();
         if end_stream {
             s.end_stream_recv = true;
         }
@@ -3252,13 +3155,19 @@ impl<S: Read + Write> Connection<S> {
         if let Some(upd) = self.conn_recv_window.replenish() {
             write_frame(&mut self.tls, &upd)?;
         }
-        if let Some(upd) = self
-            .streams
-            .get_mut(&stream_id)
-            .unwrap()
-            .recv_window
-            .replenish(stream_id)
-        {
+        let s = self.streams.get_mut(&stream_id).unwrap();
+        let upd = if !s.queue_mode {
+            s.recv_window.replenish(stream_id)
+        } else if s.end_stream_recv {
+            // Nothing more can arrive: no point reopening the window.
+            None
+        } else {
+            // The payload is granted back as the consumer takes it.
+            s.recv_window
+                .credit(overhead)
+                .map(|inc| window_update_frame(stream_id, inc))
+        };
+        if let Some(upd) = upd {
             write_frame(&mut self.tls, &upd)?;
         }
         self.tls.flush()?;
@@ -3293,6 +3202,7 @@ impl<S: Read + Write> Connection<S> {
                 // which makes the request safe to retry on a new connection.
                 s.refused = code == ERR_REFUSED_STREAM;
                 s.state = s.state.recv_rst()?;
+                self.stream_err = Some(stream_id);
                 Err(Error::BadResponse(format!(
                     "stream {stream_id} reset by server, error code {code}"
                 )))
@@ -3394,22 +3304,19 @@ fn next_data_chunk_size(max_frame_size: usize, available: i64, remaining: usize)
 // Connection pool.
 // ---------------------------------------------------------------------------
 //
-// A process-wide, lazy-init pool of idle HTTP/2 connections keyed by
-// `(scheme, host, port)`. The goal is conservative: avoid the TCP+TLS+h2
-// preface handshake on repeat requests to the same authority. We are still
-// fully synchronous (no async / threads / executor) — two threads that both
-// hit the same checked-out conn will serialize on its `Mutex`. That gives
-// "sequential multiplexing" reuse, not concurrent streams on one conn; the
-// latter would require I/O multiplexing we don't have. Saving the handshake
-// is the bulk of the win anyway.
+// A process-wide, lazy-init pool of HTTP/2 connections keyed by
+// `(scheme, host, port, partition)`. A pooled connection is *shared*: it stays
+// in the pool while requests are in flight on it, and each request opens its
+// own stream. See the "Shared connections" section below for how one
+// connection carries several streams at once.
 //
 // Connections with non-default TLS opts (`verify_tls=false` or `ca_bundle`
 // set) bypass the pool entirely. Putting those into the same map as default
 // conns risks reusing a "skip-verify" session for a future caller that did
 // NOT ask to skip verification — silent loss of TLS verification. The cheap
 // fix is to refuse to pool them; a future task can either (a) add the TLS
-// opts into the key, or (b) maintain separate pools per opts profile. We
-// pick the cheap fix and document it inline at the call site in `send()`.
+// opts into the key, or (b) maintain separate pools per opts profile. See
+// `pool_eligible`.
 
 /// Map key for a pooled HTTP/2 connection. URL userinfo, path, and query
 /// are intentionally absent — they don't affect TLS reuse.
@@ -3438,84 +3345,123 @@ impl PoolKey {
 // pool; see [`crate::pool::configure`] and `crate::pool::{per_key_cap,
 // global_cap}`.
 
-/// One pooled connection's transport type. We only pool the production
-/// transport — `TlsStream<TcpStream>` over `connect_over_tls`. Test fakes do
-/// not use the pool; the pool tests construct `PoolInner` directly with
-/// `Arc<Mutex<Connection<S>>>` values built from `FakeTls` (i.e. the pool
-/// API is generic over the transport so tests can drive it without I/O).
-type PooledConn<S> = Arc<Mutex<Connection<S>>>;
-
-/// The pool's data is internal: a `HashMap` of vectors of `Arc<Mutex<Conn>>`.
-/// The outer `Mutex<PoolInner>` is held only during the brief map mutations.
-pub(crate) struct PoolInner<S: Read + Write> {
-    entries: HashMap<PoolKey, Vec<PooledConn<S>>>,
+/// The pool: every shared connection that new requests may still be put on.
+/// The lock is held only for the brief map updates, never across I/O or while
+/// taking a connection's own lock.
+struct SharedPool {
+    entries: Mutex<HashMap<PoolKey, Vec<Arc<ConnHandle>>>>,
 }
 
-impl<S: Read + Write> PoolInner<S> {
-    fn new() -> Self {
-        PoolInner {
-            entries: HashMap::new(),
-        }
+type PoolMap = HashMap<PoolKey, Vec<Arc<ConnHandle>>>;
+
+impl SharedPool {
+    fn new() -> Arc<Self> {
+        Arc::new(SharedPool {
+            entries: Mutex::new(HashMap::new()),
+        })
     }
 
-    /// Pop one idle conn for `key`, if any. We pop from the back so reuse is
-    /// LIFO: most recently used = most likely still alive on the wire.
-    fn checkout(&mut self, key: &PoolKey) -> Option<PooledConn<S>> {
-        let bucket = self.entries.get_mut(key)?;
-        let conn = bucket.pop();
-        if bucket.is_empty() {
-            self.entries.remove(key);
-        }
-        conn
+    /// Poison-tolerant lock: a panic while another caller held the pool lock
+    /// must not wedge every future request. Only a small map is mutated under
+    /// it, so an observer that proceeds past poison sees a valid pool.
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolMap> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Return a conn to the pool. Enforces both caps; on overflow we drop the
-    /// new conn rather than evicting an existing one (a warm conn we've used
-    /// once already is more likely to survive the next request than a fresh
-    /// arrival).
-    fn release(&mut self, key: PoolKey, conn: PooledConn<S>) {
-        // Global cap takes precedence: even if this bucket has room, we
-        // refuse to grow the pool past the global ceiling.
-        let total: usize = self.entries.values().map(Vec::len).sum();
-        if total >= crate::pool::global_cap() {
-            return;
-        }
-        let bucket = self.entries.entry(key).or_default();
-        if bucket.len() >= crate::pool::per_key_cap() {
-            return;
-        }
-        bucket.push(conn);
+    /// The connections currently pooled for `key`, oldest first.
+    fn snapshot(&self, key: &PoolKey) -> Vec<Arc<ConnHandle>> {
+        self.lock().get(key).cloned().unwrap_or_default()
     }
 
-    /// For tests/diagnostics: total number of pooled conns.
-    #[cfg(test)]
-    fn total_len(&self) -> usize {
-        self.entries.values().map(Vec::len).sum()
+    fn len(&self, key: &PoolKey) -> usize {
+        self.lock().get(key).map_or(0, Vec::len)
+    }
+
+    /// Add a connection. Enforces both caps; on overflow the newcomer is left
+    /// out (it then lives only as long as the requests already on it) rather
+    /// than evicting a connection that other requests may be using. Returns
+    /// whether it was pooled.
+    fn insert(self: &Arc<Self>, key: PoolKey, conn: &Arc<ConnHandle>) -> bool {
+        {
+            let mut map = self.lock();
+            let total: usize = map.values().map(Vec::len).sum();
+            if total >= crate::pool::global_cap() {
+                return false;
+            }
+            let bucket = map.entry(key.clone()).or_default();
+            if bucket.len() >= crate::pool::per_key_cap() {
+                return false;
+            }
+            bucket.push(Arc::clone(conn));
+        }
+        *conn
+            .conn
+            .pool_ref
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((Arc::downgrade(self), key.clone()));
+        // It may have died between the dial and now, before it knew which
+        // pool to leave.
+        if !conn.conn.usable() {
+            self.remove(&key, &conn.conn);
+            return false;
+        }
+        true
+    }
+
+    /// Drop `conn` from the pool, if it is there. Requests already on it keep
+    /// it alive until they finish.
+    fn remove(&self, key: &PoolKey, conn: &Arc<SharedConn>) {
+        // Collected so the handles are dropped only after the pool lock is
+        // released: dropping the last one closes the connection, which looks
+        // the pool up again.
+        let mut removed = Vec::new();
+        {
+            let mut map = self.lock();
+            if let Some(bucket) = map.get_mut(key) {
+                let mut i = 0;
+                while i < bucket.len() {
+                    if Arc::ptr_eq(&bucket[i].conn, conn) {
+                        removed.push(bucket.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if bucket.is_empty() {
+                    map.remove(key);
+                }
+            }
+        }
+        drop(removed);
     }
 }
 
 /// Process-global pool of production HTTP/2 connections. `OnceLock` keeps
-/// init lazy and lock-free after the first observed access; the inner
-/// `Mutex` serializes the brief map updates.
-static POOL: OnceLock<Mutex<PoolInner<TlsStream<TcpStream>>>> = OnceLock::new();
+/// init lazy and lock-free after the first observed access.
+static POOL: OnceLock<Arc<SharedPool>> = OnceLock::new();
 
-fn global_pool() -> &'static Mutex<PoolInner<TlsStream<TcpStream>>> {
-    POOL.get_or_init(|| Mutex::new(PoolInner::new()))
+fn global_pool() -> &'static Arc<SharedPool> {
+    POOL.get_or_init(SharedPool::new)
 }
 
-/// Build a brand-new HTTP/2 connection: TCP → TLS (ALPN=h2) → preface.
-/// Used both by `send()` on a cold path and indirectly by anything that
-/// wants a fresh `Connection` (currently no other call sites).
-type DialedH2 = (
-    Connection<TlsStream<TcpStream>>,
-    Option<crate::cancel::CancelGuard>,
-);
+/// A TLS session on which ALPN selected `h2`, and what was learnt dialing it.
+struct DialedTls {
+    tls: TlsStream<Box<dyn NetStream>>,
+    /// A second handle to the socket, taken before TLS took ownership of it. A
+    /// shared connection reads through it (and shuts the socket down through a
+    /// clone of it); `None` if the platform would not duplicate the handle.
+    spare: Option<TcpStream>,
+    cancel_guard: Option<crate::cancel::CancelGuard>,
+    tls_info: crate::http::TlsInfo,
+    timing: crate::http::Timing,
+}
 
-fn dial_h2(req: &Request, trace: &mut dyn Write) -> Result<DialedH2> {
+/// TCP → (proxy CONNECT) → TLS with ALPN `h2`. Fails with
+/// [`Error::H2NotNegotiated`] if the server did not select `h2`.
+fn dial_h2_tls(req: &Request, trace: &mut dyn Write) -> Result<DialedTls> {
     // Reuse the shared TCP dialer so the `*   Trying ...` / `* Connected to ...`
     // trace lines and the actual socket come from the same code as HTTP/1.1.
     // The cancel guard (when a token is attached) shuts the socket down on a
-    // concurrent `cancel()`; the caller keeps it alive for the request.
+    // concurrent `cancel()`.
     let start = std::time::Instant::now();
     let (tcp, cancel_guard, namelookup) = crate::http::tcp_connect_cancellable(req, trace)?;
     let connect = start.elapsed();
@@ -3529,8 +3475,10 @@ fn dial_h2(req: &Request, trace: &mut dyn Write) -> Result<DialedH2> {
     {
         crate::http::connect_tunnel(&tcp, &req.url, p, trace)?;
     }
+    let spare = tcp.try_clone().ok();
     let opts = crate::http::tls_opts_from(req, &[b"h2"])?;
-    let tls = crate::tls::connect_over_tls(tcp, &req.url.host, opts)?;
+    let boxed: Box<dyn NetStream> = Box::new(tcp);
+    let tls = crate::tls::connect_over_tls(boxed, &req.url.host, opts)?;
     let appconnect = start.elapsed();
     crate::http::write_tls_info(&tls, trace);
     if tls.alpn_selected().is_none_or(|p| p != b"h2") {
@@ -3540,16 +3488,37 @@ fn dial_h2(req: &Request, trace: &mut dyn Write) -> Result<DialedH2> {
     }
     let _ = writeln!(trace, "* using HTTP/2");
     let tls_info = crate::http::tls_info_from(&tls);
-    let mut conn = Connection::new(tls, req.h2_recv_window)?;
-    conn.tls_info = Some(tls_info);
-    conn.dial_timing = crate::http::Timing {
-        namelookup,
-        connect: Some(connect),
-        appconnect: Some(appconnect),
-        pretransfer: Some(appconnect),
-        ..Default::default()
-    };
-    Ok((conn, cancel_guard))
+    Ok(DialedTls {
+        tls,
+        spare,
+        cancel_guard,
+        tls_info,
+        timing: crate::http::Timing {
+            namelookup,
+            connect: Some(connect),
+            appconnect: Some(appconnect),
+            pretransfer: Some(appconnect),
+            ..Default::default()
+        },
+    })
+}
+
+/// A connection used by one request at a time, driven by the calling thread:
+/// the path for requests that may not share a connection (see
+/// [`pool_eligible`]).
+type DialedH2 = (
+    Connection<TlsStream<Box<dyn NetStream>>>,
+    Option<crate::cancel::CancelGuard>,
+);
+
+/// Build a brand-new, unshared HTTP/2 connection: TCP → TLS (ALPN=h2) →
+/// preface. The caller keeps the cancel guard alive for the request.
+fn dial_h2(req: &Request, trace: &mut dyn Write) -> Result<DialedH2> {
+    let d = dial_h2_tls(req, trace)?;
+    let mut conn = Connection::new(d.tls, req.h2_recv_window)?;
+    conn.tls_info = Some(d.tls_info);
+    conn.dial_timing = d.timing;
+    Ok((conn, d.cancel_guard))
 }
 
 /// True if a pooled connection may be shared with `req`. The [`PoolKey`] only
@@ -3575,19 +3544,18 @@ fn pool_eligible(req: &Request) -> bool {
         && req.resolve.is_empty()
 }
 
-/// Send a single request/response over an HTTP/2 connection, reusing a
-/// pooled connection for the same `(scheme, host, port)` when possible.
+/// Send a single request/response over HTTP/2.
 ///
-/// Flow:
+/// A pool-eligible request (see [`pool_eligible`]) goes on a shared pooled
+/// connection for its `(scheme, host, port)`: it opens the next stream on a
+/// connection that may be carrying other requests at that moment, and the
+/// connection stays in the pool afterwards. With none pooled, one is dialed
+/// and pooled. A request that fails on a reused connection before the server
+/// can have acted on it is re-sent once on a fresh connection (see
+/// [`StreamFail::retryable`]).
 ///
-/// 1. Build a `PoolKey` and check whether the request's TLS opts are pool-
-///    eligible. Non-default opts (`-k` / `--cacert`) bypass the pool.
-/// 2. On a pool hit, lock the conn's `Mutex`, sanity-check `is_usable`, run
-///    one request on it. On success and still-usable, release back. On any
-///    error during send/drive, drop the conn (its wire position may be
-///    inconsistent — mid-frame, mid-CONTINUATION — and we cannot recover).
-/// 3. On a pool miss, dial a fresh conn, run the request, and release on
-///    success.
+/// Any other request dials a connection of its own, which is closed when the
+/// response is complete.
 pub fn send(req: Request, trace: &mut dyn Write) -> Result<Response> {
     if req.url.scheme != "https" {
         // h2c (cleartext HTTP/2 with upgrade) is out of scope for v1.
@@ -3596,128 +3564,16 @@ pub fn send(req: Request, trace: &mut dyn Write) -> Result<Response> {
             req.url.scheme
         )));
     }
-
-    let key = PoolKey::from_request(&req);
-    let eligible = pool_eligible(&req);
-
-    // -------- Pool path --------
-    // We make at most one attempt against a pooled conn. If the pooled
-    // conn turns out to be unusable (or fails mid-request) we fall through
-    // to the cold-dial path below; we don't loop popping more pooled conns,
-    // because in practice a dead pooled conn is almost always the first
-    // symptom of a dead idle pool — better to spend the handshake than
-    // burn through every entry.
-    if eligible {
-        let pooled = {
-            // Poison-tolerant locking (matches the HTTP/1.1 pool and the TLS
-            // verify-posture isolation fix): a panic while another caller held
-            // the pool lock must not wedge every future request. We only ever
-            // mutate a small map under this lock, so an observer that proceeds
-            // past poison sees a structurally valid (if possibly stale) pool.
-            let mut guard = global_pool().lock().unwrap_or_else(|e| e.into_inner());
-            guard.checkout(&key)
-        };
-        if let Some(arc) = pooled {
-            // Hold the per-conn lock for the whole request — sequential
-            // reuse only. The pool-wide lock has already been released.
-            let mut conn_guard = arc.lock().unwrap_or_else(|e| e.into_inner());
-            if conn_guard.is_usable() {
-                let _ = writeln!(trace, "* Reusing existing connection from pool");
-                let first_id = conn_guard.next_stream_id;
-                match run_one_request(&mut conn_guard, &req, trace) {
-                    Ok(resp) => {
-                        let still_usable = conn_guard.is_usable();
-                        drop(conn_guard);
-                        if still_usable {
-                            let mut guard = global_pool().lock().unwrap_or_else(|e| e.into_inner());
-                            guard.release(key, arc);
-                            let _ = writeln!(trace, "* Connection kept alive (pooled)");
-                        } else {
-                            let _ = writeln!(trace, "* Connection closed");
-                        }
-                        return Ok(resp);
-                    }
-                    Err(e) => {
-                        // Wire state may now be inconsistent: never re-pool.
-                        // Retry on a fresh connection only when the server
-                        // provably did not act on the request (see
-                        // `pooled_failure_retryable`); otherwise a POST the
-                        // server processed before resetting the stream would
-                        // silently be sent twice.
-                        let retry = pooled_failure_retryable(&conn_guard, first_id, &req, &e);
-                        drop(conn_guard);
-                        if !retry {
-                            let _ = writeln!(trace, "* Connection closed");
-                            return Err(e);
-                        }
-                        let _ = writeln!(
-                            trace,
-                            "* Pooled connection unusable ({e}); retrying on a fresh connection"
-                        );
-                    }
-                }
-            } else {
-                // Unusable on checkout: just drop, do not re-pool.
-                let _ = writeln!(
-                    trace,
-                    "* Pooled connection unusable (connection closed); reconnecting"
-                );
-            }
-        }
+    if pool_eligible(&req) && shared_available() {
+        return shared_send(global_via(), &req, trace);
     }
-
-    // -------- Cold-dial path --------
     let (mut fresh, _cancel_guard) = dial_h2(&req, trace)?;
     let mut resp = run_one_request(&mut fresh, &req, trace)?;
-    apply_dial_timing(&mut resp, &fresh);
-    if eligible && fresh.is_usable() {
-        let arc = Arc::new(Mutex::new(fresh));
-        let mut guard = global_pool().lock().unwrap_or_else(|e| e.into_inner());
-        guard.release(key, arc);
-        let _ = writeln!(trace, "* Connection kept alive (pooled)");
-    } else {
-        let _ = writeln!(trace, "* Connection closed");
-    }
+    apply_dial_timing(&mut resp, &fresh.dial_timing);
+    let _ = writeln!(trace, "* Connection closed");
     Ok(resp)
 }
 
-/// Whether a request that failed on a *pooled* connection may be re-sent on a
-/// fresh one. Mirrors curl: only when the server provably did no application
-/// processing —
-///
-/// - the stream was never opened (nothing was sent);
-/// - its id is above a GOAWAY's last-stream-id (RFC 9113 §6.8);
-/// - it was reset with REFUSED_STREAM (§8.7); or
-/// - the (stale) connection failed at the transport level before *any* frame
-///   for the stream arrived, and the method is idempotent (RFC 9110 §9.2.2),
-///   so a repeat is harmless even if the server did see it.
-///
-/// `first_id` is the connection's `next_stream_id` before the attempt.
-fn pooled_failure_retryable<S: Read + Write>(
-    conn: &Connection<S>,
-    first_id: u32,
-    req: &Request,
-    err: &Error,
-) -> bool {
-    if conn.next_stream_id == first_id {
-        return true;
-    }
-    let id = first_id;
-    if conn.goaway_received.is_some_and(|last| id > last) {
-        return true;
-    }
-    let stream = conn.streams.get(&id);
-    if stream.is_some_and(|s| s.refused) {
-        return true;
-    }
-    let transport_failure = matches!(err, Error::Io(_) | Error::UnexpectedEof);
-    let nothing_received = stream.is_none_or(|s| !s.rx_any);
-    let method = crate::http::effective_method(req);
-    let idempotent = ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"]
-        .iter()
-        .any(|m| method.eq_ignore_ascii_case(m));
-    transport_failure && nothing_received && idempotent
-}
 
 /// Drive one request/response exchange on an already-established conn.
 /// Factored out so both pool-hit and pool-miss paths share the same body.
@@ -3895,9 +3751,15 @@ fn run_one_request_to<S: Read + Write>(
     Ok(resp)
 }
 
-/// Stream an HTTP/2 response body straight to `sink` instead of buffering it.
-/// Always cold-dials (the streaming path does not pool) and closes the
-/// connection afterward; the returned [`Response`] carries an empty `body`.
+/// Stream an HTTP/2 response body straight to `sink` instead of buffering it;
+/// the returned [`Response`] carries an empty `body`.
+///
+/// Connections are used as in [`send`]: a pool-eligible request takes a stream
+/// on a shared pooled connection, which stays pooled afterwards — also when
+/// `sink` fails or the transfer is abandoned half-way, since only the stream
+/// is reset. Bytes reach `sink` as they arrive, and the stream's flow-control
+/// window is reopened only as `sink` accepts them, so a slow sink holds back
+/// this stream and no other.
 pub fn send_to(
     req: Request,
     sink: &mut dyn Write,
@@ -3910,21 +3772,25 @@ pub fn send_to(
             req.url.scheme
         )));
     }
+    if pool_eligible(&req) && shared_available() {
+        return shared_send_to(global_via(), &req, sink, on_head, trace);
+    }
     let (mut fresh, _cancel_guard) = dial_h2(&req, trace)?;
     let mut resp = run_one_request_to(&mut fresh, &req, sink, on_head, trace)?;
-    apply_dial_timing(&mut resp, &fresh);
+    apply_dial_timing(&mut resp, &fresh.dial_timing);
     let _ = writeln!(trace, "* Connection closed");
     Ok(resp)
 }
 
 /// Copy a freshly-dialed connection's per-phase timing onto its first response.
 /// (Pooled reuse leaves these phases unset, matching curl's reuse semantics.)
-fn apply_dial_timing<S: Read + Write>(resp: &mut Response, conn: &Connection<S>) {
-    resp.timing.namelookup = conn.dial_timing.namelookup;
-    resp.timing.connect = conn.dial_timing.connect;
-    resp.timing.appconnect = conn.dial_timing.appconnect;
-    resp.timing.pretransfer = conn.dial_timing.pretransfer;
+fn apply_dial_timing(resp: &mut Response, dial: &crate::http::Timing) {
+    resp.timing.namelookup = dial.namelookup;
+    resp.timing.connect = dial.connect;
+    resp.timing.appconnect = dial.appconnect;
+    resp.timing.pretransfer = dial.pretransfer;
 }
+
 
 /// Build the HPACK-encoded header block for the request: pseudo-headers in the
 /// required order (RFC 9113 §8.3.1), then lowercased user headers (skipping
@@ -4213,8 +4079,8 @@ fn clone_error(e: &Error) -> Error {
 /// - An empty `reqs` returns an empty `Vec`.
 /// - A non-`https` request, or any request whose origin differs from the
 ///   first, makes the batch fall back to issuing **every** request
-///   sequentially via [`send`] (each on its own pooled connection). The
-///   results are still correct and in order; you just don't get multiplexing.
+///   sequentially via [`send`]. The results are still correct and in order;
+///   you just don't get multiplexing.
 /// - If the common origin is not pool-eligible (i.e. `-k` /
 ///   `--insecure` or a custom `--cacert`), we likewise fall back to
 ///   sequential [`send`] — the same TLS-posture isolation rule the pool
@@ -4223,12 +4089,14 @@ fn clone_error(e: &Error) -> Error {
 /// - If the server doesn't negotiate ALPN `h2` on the shared connection, we
 ///   fall back to sequential [`send`] (which itself does the h2→h1.1 dance).
 ///
-/// On the happy path: one TCP+TLS handshake, N concurrent streams, interleaved
-/// frame I/O, demultiplexed responses. A single stream's `RST_STREAM` /
-/// per-stream protocol error fails only that request; the rest still complete.
-/// A connection-level failure (transport error, GOAWAY beyond a stream's id)
-/// fails the affected subset. The successful connection is returned to the pool
-/// when still usable.
+/// On the happy path: one TCP+TLS handshake (none, if a connection to the
+/// origin is already pooled), N concurrent streams, interleaved frame I/O,
+/// demultiplexed responses. The batch runs on the shared pooled connection, so
+/// it coexists with whatever other requests are on it, and never opens more
+/// streams than the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` leaves free. A
+/// single stream's `RST_STREAM` / per-stream protocol error fails only that
+/// request; the rest still complete. A connection-level failure (transport
+/// error, GOAWAY beyond a stream's id) fails the affected subset.
 pub fn send_multiplexed(reqs: Vec<Request>, trace: &mut dyn Write) -> Vec<Result<Response>> {
     if reqs.is_empty() {
         return Vec::new();
@@ -4244,81 +4112,1615 @@ pub fn send_multiplexed(reqs: Vec<Request>, trace: &mut dyn Write) -> Vec<Result
         });
     let all_eligible = reqs.iter().all(pool_eligible);
 
-    if !same_origin_https || !all_eligible {
-        // Preconditions not met — fall back to issuing each request on its own
-        // (pooled) connection, sequentially. Still correct, just not multiplexed.
+    if !same_origin_https || !all_eligible || !shared_available() {
+        // Preconditions not met — fall back to issuing each request on its
+        // own, sequentially. Still correct, just not multiplexed.
         let _ = writeln!(
             trace,
             "* multiplexing preconditions not met (mixed origin / non-https / non-pool-eligible TLS); issuing requests sequentially"
         );
         return reqs.into_iter().map(|r| send(r, trace)).collect();
     }
+    shared_send_multiplexed(global_via(), reqs, trace)
+}
 
-    let key = PoolKey::from_request(first);
+// ---------------------------------------------------------------------------
+// Shared connections: several requests in flight on one connection, from
+// different threads, each reading its response as it arrives.
+// ---------------------------------------------------------------------------
+//
+// Who does what:
+//
+// * One *reader thread* per connection owns the read side of the socket. It
+//   reads frames and applies each to the `Connection` state machine under the
+//   connection's mutex (`SharedConn::st`), then wakes every waiter through the
+//   one condvar (`SharedConn::cv`). Because it runs whether or not anybody is
+//   waiting, SETTINGS and PING are acknowledged, the connection-level window
+//   is reopened and a GOAWAY or a dead socket is noticed while every stream is
+//   idle — for instance while the caller sits on an unread `BodyReader`.
+//
+// * A *request thread* never reads the socket. It opens its stream and writes
+//   under the mutex, then waits on the condvar for its stream's head, data,
+//   end, or failure, re-checking the stream each time it is woken. Every such
+//   check-then-wait holds the mutex from the check to the wait, and every
+//   change a waiter looks at is made under the mutex and followed by a
+//   `notify_all`, so no wakeup is lost. Waits are bounded by the request's
+//   inactivity timeout and deadline (`Limits`).
+//
+// * Nobody writes to the socket while holding the mutex. The state machine
+//   writes into a memory buffer (`OutBuf`); `SharedConn::flush` then lets one
+//   thread at a time move that buffer to the socket with the mutex released.
+//   Frames therefore reach the wire in the order the state machine produced
+//   them, and a write that blocks holds up neither the reader thread's
+//   bookkeeping nor another stream's timeout.
+//
+// Flow control: the connection-level receive window is granted back as DATA
+// is received and demultiplexed; a stream's own window only as its consumer
+// takes the bytes (`StreamHandle::next_chunk`). A stream nobody reads thus
+// fills at most one stream window and then stalls alone, while the connection
+// window stays open for the others. Request bodies are sent a frame at a time,
+// each sender waiting for its own stream's and the connection's send window,
+// so uploads interleave.
+//
+// `SETTINGS_MAX_CONCURRENT_STREAMS`: a request that finds every pooled
+// connection to its origin at the peer's limit opens another connection, up
+// to the pool's per-origin cap, and beyond that waits for a stream to finish
+// (`acquire_stream`).
+//
+// A stream that fails alone (reset by the peer, malformed response, cancelled,
+// or its handle dropped half-read, which sends RST_STREAM) is removed from the
+// connection and reported to its own request; the connection stays pooled. A
+// GOAWAY takes the connection out of the pool and fails the streams above its
+// last-stream-id (retryably), while the lower ones finish. A dead connection
+// fails every stream still waiting on it.
 
-    // Try a pooled connection first; fall back to a cold dial. We do NOT pump
-    // the batch over a pooled conn that turns out unusable mid-flight — instead
-    // we cold-dial a fresh one and run the whole batch there (a half-consumed
-    // batch is hard to reason about; a clean re-run is simpler and correct
-    // because none of these requests have been observed as sent yet).
-    let pooled = {
-        let mut guard = global_pool().lock().unwrap_or_else(|e| e.into_inner());
-        guard.checkout(&key)
+/// RST_STREAM error code CANCEL (RFC 9113 §7).
+const ERR_CANCEL: u32 = 0x8;
+
+/// How many unsent bytes may sit in a shared connection's output buffer
+/// before request bodies stop adding to it and wait for the socket.
+const OUT_HIGH_WATER: usize = 256 * 1024;
+
+/// The transport of a shared connection. `read` is only ever called by the
+/// connection's reader thread; the other methods by any thread, one at a time
+/// (see [`SharedConn::flush`]), possibly while a `read` is blocked.
+trait H2Io: Send + Sync {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize>;
+    fn write_all(&self, data: &[u8]) -> io::Result<()>;
+    fn flush(&self) -> io::Result<()>;
+    /// Close the socket in both directions, unblocking a parked `read`.
+    fn shutdown(&self);
+}
+
+/// TLS over TCP: the production transport.
+struct TlsIo {
+    tls: crate::tls::TlsConn,
+    /// A handle to the same socket, for [`H2Io::shutdown`].
+    sock: TcpStream,
+}
+
+impl H2Io for TlsIo {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.tls.read(buf)
+    }
+    fn write_all(&self, data: &[u8]) -> io::Result<()> {
+        self.tls.write(data)
+    }
+    fn flush(&self) -> io::Result<()> {
+        self.tls.flush()
+    }
+    fn shutdown(&self) {
+        // Already closed (`NotConnected`) is as good as closed.
+        let _ = self.sock.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// [`Read`] over an [`H2Io`], for the reader thread's `read_frame`.
+struct IoReader<'a>(&'a dyn H2Io);
+
+impl Read for IoReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+/// What a shared connection's state machine writes into: frames accumulate
+/// here and [`SharedConn::flush`] moves them to the socket. Never read from —
+/// the reader thread reads the socket itself and feeds
+/// [`Connection::process_frame`].
+struct OutBuf(Vec<u8>);
+
+impl Write for OutBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for OutBuf {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "http2: a shared connection is read by its reader thread",
+        ))
+    }
+}
+
+/// Whose fault a stream's failure was, which decides whether the request may
+/// be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blame {
+    /// This side gave up or failed: timeout, cancellation, a failing sink.
+    Local,
+    /// The peer promised it did not process the request: the stream is above
+    /// a GOAWAY's last-stream-id (RFC 9113 §6.8) or was reset with
+    /// REFUSED_STREAM (§8.7).
+    Unprocessed,
+    /// The connection failed. `rx_any`: a frame for this stream had arrived.
+    Connection { rx_any: bool },
+    /// The stream alone failed: reset by the peer, or a malformed response.
+    Stream,
+}
+
+/// Why a request on a shared connection did not complete.
+#[derive(Debug)]
+struct StreamFail {
+    err: Error,
+    blame: Blame,
+}
+
+impl StreamFail {
+    fn local(err: Error) -> Self {
+        StreamFail {
+            err,
+            blame: Blame::Local,
+        }
+    }
+
+    fn dup(&self) -> Self {
+        StreamFail {
+            err: clone_error(&self.err),
+            blame: self.blame,
+        }
+    }
+
+    /// Whether the request may be re-sent on a fresh connection. Mirrors curl:
+    /// only when the server provably did no application processing —
+    ///
+    /// - the peer said so ([`Blame::Unprocessed`]); or
+    /// - a *reused* (so possibly stale) connection failed at the transport
+    ///   level before any frame for the stream arrived, and the method is
+    ///   idempotent (RFC 9110 §9.2.2), so a repeat is harmless even if the
+    ///   server did see it.
+    fn retryable(&self, reused: bool, req: &Request) -> bool {
+        match self.blame {
+            Blame::Unprocessed => true,
+            Blame::Connection { rx_any } => {
+                let transport = matches!(self.err, Error::Io(_) | Error::UnexpectedEof);
+                let method = crate::http::effective_method(req);
+                let idempotent = ["GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"]
+                    .iter()
+                    .any(|m| method.eq_ignore_ascii_case(m));
+                reused && transport && !rx_any && idempotent
+            }
+            Blame::Local | Blame::Stream => false,
+        }
+    }
+}
+
+/// Everything about a shared connection that changes, guarded by
+/// [`SharedConn::st`].
+struct SharedState {
+    conn: Connection<OutBuf>,
+    /// Set once, when the connection can carry nothing more: every stream
+    /// still on it fails with (a copy of) this.
+    dead: Option<Error>,
+    /// A thread is moving `conn.tls` to the socket (see [`SharedConn::flush`]).
+    flushing: bool,
+    /// Streams that failed on their own and were removed from `conn.streams`,
+    /// until their request picks the failure up.
+    failures: HashMap<u32, StreamFail>,
+    /// The peer's GOAWAY has been acted on (connection taken out of the pool).
+    goaway_noted: bool,
+}
+
+impl SharedState {
+    /// Take `id` off the connection as failed with `err`, for its request to
+    /// find. Later frames for it are then frames for a forgotten stream, which
+    /// the state machine ignores.
+    fn fail_stream(&mut self, id: u32, err: Error) {
+        let Some(s) = self.conn.streams.remove(&id) else {
+            return;
+        };
+        let blame = if s.refused {
+            Blame::Unprocessed
+        } else {
+            Blame::Stream
+        };
+        self.failures.insert(id, StreamFail { err, blame });
+    }
+
+    /// After a frame: if the peer has sent GOAWAY, fail the streams it will
+    /// not process (ids above its last-stream-id). Returns true the first
+    /// time, when the connection must leave the pool.
+    fn note_goaway(&mut self) -> bool {
+        let Some(last) = self.conn.goaway_received else {
+            return false;
+        };
+        let doomed: Vec<u32> = self
+            .conn
+            .streams
+            .iter()
+            // Don't clobber a stream that actually completed.
+            .filter(|(id, s)| **id > last && !s.response_complete())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in doomed {
+            self.conn.streams.remove(&id);
+            self.failures.insert(
+                id,
+                StreamFail {
+                    err: Error::BadResponse(format!(
+                        "stream {id} not processed: GOAWAY last-stream-id={last}"
+                    )),
+                    blame: Blame::Unprocessed,
+                },
+            );
+        }
+        !std::mem::replace(&mut self.goaway_noted, true)
+    }
+
+    /// Forget stream `id`, telling the peer to stop (RST_STREAM with `code`)
+    /// unless both directions are already closed. Returns whether the stream
+    /// was still on the connection.
+    fn reset_stream(&mut self, id: u32, code: u32) -> bool {
+        let Some(s) = self.conn.streams.remove(&id) else {
+            return false;
+        };
+        if s.state != StreamState::Closed && self.dead.is_none() {
+            // Writing to `OutBuf` cannot fail.
+            let _ = write_frame_parts(
+                &mut self.conn.tls,
+                F_RST_STREAM,
+                0,
+                id,
+                &code.to_be_bytes(),
+            );
+        }
+        true
+    }
+
+    /// Why stream `id` can make no further progress, if it cannot.
+    fn failure_of(&self, id: u32) -> Option<StreamFail> {
+        if let Some(f) = self.failures.get(&id) {
+            return Some(f.dup());
+        }
+        let stream = self.conn.streams.get(&id);
+        if let Some(e) = &self.dead {
+            return Some(StreamFail {
+                err: clone_error(e),
+                blame: Blame::Connection {
+                    rx_any: stream.is_some_and(|s| s.rx_any),
+                },
+            });
+        }
+        if stream.is_none() {
+            return Some(StreamFail::local(Error::BadResponse(format!(
+                "http2: stream {id} is no longer open"
+            ))));
+        }
+        None
+    }
+
+    /// A value that changes whenever stream `id` moves forward: bytes
+    /// received, response heads, end of stream, room to send. Used to restart
+    /// a waiter's inactivity timeout.
+    fn progress_of(&self, id: u32) -> (u64, u32, i64) {
+        match self.conn.streams.get(&id) {
+            Some(s) => (
+                s.streamed_len + s.body.len() as u64,
+                s.interim_count + u32::from(s.final_status.is_some()) + u32::from(s.end_stream_recv),
+                s.send_budget(&self.conn.conn_send_window),
+            ),
+            None => (0, 0, 0),
+        }
+    }
+
+    /// Whether a new stream could be opened right now, were there a free slot.
+    fn open_for_streams(&self) -> bool {
+        self.dead.is_none() && self.conn.accepts_new_streams()
+    }
+
+    fn at_stream_limit(&self) -> bool {
+        self.conn.streams.len() as u64 >= self.conn.peer.max_concurrent_streams as u64
+    }
+}
+
+/// One shared HTTP/2 connection. See the section comment above.
+struct SharedConn {
+    io: Box<dyn H2Io>,
+    st: Mutex<SharedState>,
+    /// Signalled (`notify_all`) after every change to `st` a waiter may be
+    /// waiting for.
+    cv: Condvar,
+    /// The pool this connection is in and the key it is under, so it can take
+    /// itself out when it dies or is told to go away. A leaf lock: nothing
+    /// else is locked while it is held.
+    pool_ref: Mutex<Option<(Weak<SharedPool>, PoolKey)>>,
+}
+
+type StateGuard<'a> = std::sync::MutexGuard<'a, SharedState>;
+
+impl SharedConn {
+    fn lock(&self) -> StateGuard<'_> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Move what the state machine has queued to the socket. Takes the guard
+    /// and gives the lock up: the socket write happens without it.
+    ///
+    /// One thread flushes at a time. A caller that finds a flush in progress
+    /// returns at once, and its bytes are taken by that flush: the flusher
+    /// only stops after finding the buffer empty *under the lock*, so nothing
+    /// queued can be left behind. Callers must re-check whatever they are
+    /// waiting for after calling this, since the lock was released.
+    fn flush<'a>(&'a self, mut st: StateGuard<'a>) {
+        if st.flushing {
+            return;
+        }
+        st.flushing = true;
+        loop {
+            let bytes = std::mem::take(&mut st.conn.tls.0);
+            if bytes.is_empty() || st.dead.is_some() {
+                st.flushing = false;
+                return;
+            }
+            drop(st);
+            let res = self.io.write_all(&bytes).and_then(|()| self.io.flush());
+            st = self.lock();
+            if let Err(e) = res {
+                st.flushing = false;
+                if st.dead.is_none() {
+                    st.dead = Some(Error::Io(e));
+                }
+                drop(st);
+                // Wakes the reader thread, which takes the connection out of
+                // the pool on its way out.
+                self.io.shutdown();
+                self.cv.notify_all();
+                return;
+            }
+            // Request bodies wait for the buffer to drain.
+            self.cv.notify_all();
+        }
+    }
+
+    /// [`flush`](Self::flush), then take the lock again.
+    fn flush_relock<'a>(&'a self, st: StateGuard<'a>) -> StateGuard<'a> {
+        self.flush(st);
+        self.lock()
+    }
+
+    /// The connection is finished: fail every waiter with `err` (unless an
+    /// earlier failure already did), close the socket, leave the pool.
+    fn kill(self: &Arc<Self>, err: Error) {
+        {
+            let mut st = self.lock();
+            if st.dead.is_none() {
+                st.dead = Some(err);
+            }
+        }
+        self.io.shutdown();
+        self.cv.notify_all();
+        self.evict_from_pool();
+    }
+
+    /// Take this connection out of its pool, if it is in one. Must be called
+    /// with no lock held.
+    fn evict_from_pool(self: &Arc<Self>) {
+        let slot = self
+            .pool_ref
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some((pool, key)) = slot {
+            if let Some(pool) = pool.upgrade() {
+                pool.remove(&key, self);
+            }
+        }
+    }
+
+    /// Whether new requests may be put on this connection.
+    fn usable(&self) -> bool {
+        self.lock().open_for_streams()
+    }
+
+    /// Give up on stream `id` on behalf of a cancelled request: its waiter
+    /// finds [`Error::Cancelled`], the peer gets RST_STREAM.
+    fn cancel_stream(&self, id: u32) {
+        let mut st = self.lock();
+        if st.reset_stream(id, ERR_CANCEL) {
+            st.failures
+                .insert(id, StreamFail::local(Error::Cancelled));
+        }
+        self.cv.notify_all();
+        self.flush(st);
+    }
+
+    /// A request is done with stream `id`, finished or not: free its slot. A
+    /// stream that is not finished is reset, which is what makes dropping a
+    /// half-read body cancel that stream and nothing else.
+    fn release_stream(&self, id: u32) {
+        let mut st = self.lock();
+        st.reset_stream(id, ERR_CANCEL);
+        st.failures.remove(&id);
+        // A slot is free: wake whoever waits for one.
+        self.cv.notify_all();
+        self.flush(st);
+    }
+}
+
+/// The reader thread: read frames, apply them, wake the waiters. Ends when the
+/// socket does (which [`SharedConn::kill`] forces).
+fn reader_loop(conn: Arc<SharedConn>) {
+    let mut rd = io::BufReader::with_capacity(32 * 1024, IoReader(&*conn.io));
+    let err = loop {
+        let frame = match read_frame(&mut rd) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Error::UnexpectedEof,
+            Err(e) => break Error::Io(e),
+        };
+        let mut st = conn.lock();
+        if st.dead.is_some() {
+            break Error::UnexpectedEof;
+        }
+        if let Err(e) = st.conn.process_frame(frame, None) {
+            match st.conn.stream_err.take() {
+                // One stream's failure: the connection carries on.
+                Some(id) => st.fail_stream(id, e),
+                None => break e,
+            }
+        }
+        let evict = st.note_goaway();
+        conn.cv.notify_all();
+        // Acknowledgements and window updates the frame gave rise to.
+        conn.flush(st);
+        if evict {
+            conn.evict_from_pool();
+        }
     };
-    if let Some(arc) = pooled {
-        let mut conn_guard = arc.lock().unwrap_or_else(|e| e.into_inner());
-        if conn_guard.is_usable() {
+    conn.kill(err);
+}
+
+/// A reference that keeps a shared connection open: held by the pool and by
+/// every request on the connection. When the last one goes, the socket is
+/// closed and the reader thread ends. (The reader thread itself holds only the
+/// [`SharedConn`], so it does not keep the connection open.)
+struct ConnHandle {
+    conn: Arc<SharedConn>,
+}
+
+impl Drop for ConnHandle {
+    fn drop(&mut self) {
+        self.conn
+            .kill(Error::BadResponse("http2: connection closed".into()));
+    }
+}
+
+impl ConnHandle {
+    /// Wrap a handshaken transport and its state machine (whose preface and
+    /// SETTINGS are still in its `OutBuf`), and start the reader thread.
+    fn spawn(io: Box<dyn H2Io>, conn: Connection<OutBuf>) -> Result<Arc<ConnHandle>> {
+        let shared = Arc::new(SharedConn {
+            io,
+            st: Mutex::new(SharedState {
+                conn,
+                dead: None,
+                flushing: false,
+                failures: HashMap::new(),
+                goaway_noted: false,
+            }),
+            cv: Condvar::new(),
+            pool_ref: Mutex::new(None),
+        });
+        let for_thread = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("rsurl-h2".into())
+            .spawn(move || reader_loop(for_thread))
+            .map_err(Error::Io)?;
+        Ok(Arc::new(ConnHandle { conn: shared }))
+    }
+
+    /// Open a stream for `req` and queue its HEADERS. `queue_mode`: the
+    /// response body will be read through [`StreamHandle::next_chunk`].
+    fn start_stream(
+        self: &Arc<Self>,
+        req: &Request,
+        queue_mode: bool,
+        reused: bool,
+        trace: &mut dyn Write,
+    ) -> std::result::Result<StreamHandle, StartErr> {
+        let c = &self.conn;
+        let id = {
+            let mut st = c.lock();
+            if !st.open_for_streams() {
+                return Err(StartErr::Unusable);
+            }
+            if st.at_stream_limit() {
+                return Err(StartErr::Busy);
+            }
+            let id = st.conn.open_stream().map_err(|_| StartErr::Unusable)?;
+            if let Err(e) = st.conn.write_request_headers(id, req) {
+                st.conn.streams.remove(&id);
+                return Err(StartErr::Fatal(e));
+            }
+            if let Some(s) = st.conn.streams.get_mut(&id) {
+                s.queue_mode = queue_mode;
+            }
+            c.flush(st);
+            id
+        };
+        // From here the handle owns the stream: dropping it resets the stream.
+        let mut handle = StreamHandle {
+            conn: Arc::clone(self),
+            id,
+            limits: Limits::of(req),
+            cancel: None,
+        };
+        // Registered with no connection lock held: the hook takes it.
+        if let Some(token) = &req.cancel {
+            let weak = Arc::downgrade(c);
+            handle.cancel = Some(token.register(Box::new(move || {
+                if let Some(c) = weak.upgrade() {
+                    c.cancel_stream(id);
+                }
+            })));
+        }
+        if reused {
+            let _ = writeln!(trace, "* Reusing existing connection from pool");
+        }
+        trace_request(req, trace);
+        Ok(handle)
+    }
+
+    /// Wait up to `max` for a stream slot to come free (or for the connection
+    /// to stop taking streams, which the caller then finds out).
+    fn wait_for_slot(&self, max: Duration) {
+        let c = &self.conn;
+        let until = Instant::now() + max;
+        let mut st = c.lock();
+        while st.open_for_streams() && st.at_stream_limit() {
+            let now = Instant::now();
+            if now >= until {
+                return;
+            }
+            st = c
+                .cv
+                .wait_timeout(st, until - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn tls_info(&self) -> Option<crate::http::TlsInfo> {
+        self.conn.lock().conn.tls_info.clone()
+    }
+
+    fn dial_timing(&self) -> crate::http::Timing {
+        self.conn.lock().conn.dial_timing.clone()
+    }
+}
+
+/// Why [`ConnHandle::start_stream`] opened no stream.
+enum StartErr {
+    /// The peer's concurrent-stream limit is reached; a slot may free up.
+    Busy,
+    /// The connection takes no more streams (dead, GOAWAY, ids used up).
+    Unusable,
+    /// The request itself could not be sent.
+    Fatal(Error),
+}
+
+/// The time limits of one request: how long it may wait without its stream
+/// moving ([`Request::read_timeout`]), and when it must be over
+/// ([`Request::max_time`]).
+#[derive(Clone, Copy)]
+struct Limits {
+    idle: Option<Duration>,
+    deadline: Option<Instant>,
+}
+
+impl Limits {
+    fn of(req: &Request) -> Self {
+        Limits {
+            idle: req.read_timeout,
+            deadline: req.max_time.map(|d| Instant::now() + d),
+        }
+    }
+}
+
+/// Bounded condvar waits for one request.
+struct Waiter {
+    limits: Limits,
+    idle_until: Option<Instant>,
+}
+
+impl Waiter {
+    fn new(limits: Limits) -> Self {
+        let mut w = Waiter {
+            limits,
+            idle_until: None,
+        };
+        w.touch();
+        w
+    }
+
+    /// The stream moved: restart the inactivity timeout.
+    fn touch(&mut self) {
+        self.idle_until = self.limits.idle.map(|d| Instant::now() + d);
+    }
+
+    /// Wait to be woken, or fail if a limit has passed. The caller holds the
+    /// lock since it last checked its condition, and checks again on return;
+    /// a limit is only reported on the *next* call, so a condition that became
+    /// true at the last moment wins. Restarts the inactivity timeout if
+    /// stream `id` moved meanwhile.
+    fn wait<'a>(
+        &mut self,
+        conn: &'a SharedConn,
+        st: StateGuard<'a>,
+        id: u32,
+    ) -> std::result::Result<StateGuard<'a>, StreamFail> {
+        let now = Instant::now();
+        if self.limits.deadline.is_some_and(|t| t <= now) {
+            return Err(StreamFail::local(Error::BadResponse(
+                "operation timed out".into(),
+            )));
+        }
+        if self.idle_until.is_some_and(|t| t <= now) {
+            return Err(StreamFail::local(Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "http2: timed out waiting for the server",
+            ))));
+        }
+        let until = match (self.limits.deadline, self.idle_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let before = st.progress_of(id);
+        let st = match until {
+            Some(t) => {
+                conn.cv
+                    .wait_timeout(st, t - now)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+            None => conn.cv.wait(st).unwrap_or_else(|e| e.into_inner()),
+        };
+        if st.progress_of(id) != before {
+            self.touch();
+        }
+        Ok(st)
+    }
+}
+
+/// One request's stream on a shared connection. Dropping it frees the stream:
+/// if the exchange is not finished the peer is sent RST_STREAM, and the
+/// connection carries on.
+struct StreamHandle {
+    conn: Arc<ConnHandle>,
+    id: u32,
+    limits: Limits,
+    /// Keeps the request's cancellation hook registered. Dropped after
+    /// [`Drop::drop`] has run, with no connection lock held (the hook table's
+    /// lock is taken before the connection's by `cancel()`, never after).
+    cancel: Option<crate::cancel::CancelGuard>,
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        self.conn.conn.release_stream(self.id);
+    }
+}
+
+impl StreamHandle {
+    /// Send the request body, a frame at a time, as this stream's and the
+    /// connection's send windows allow. Stops early, successfully, if the
+    /// server has already answered in full (RFC 9113 §8.1): the response
+    /// stands and the rest of the body is abandoned with RST_STREAM(NO_ERROR).
+    fn upload(&self, body: &[u8], w: &mut Waiter) -> std::result::Result<(), StreamFail> {
+        let c = &*self.conn.conn;
+        let id = self.id;
+        let mut off = 0;
+        let mut st = c.lock();
+        while off < body.len() {
+            if let Some(f) = st.failure_of(id) {
+                return Err(f);
+            }
+            let limit = st.conn.send_frame_limit();
+            let st_ref = &mut *st;
+            let Some(s) = st_ref.conn.streams.get_mut(&id) else {
+                break; // not reached: `failure_of` reports a missing stream
+            };
+            if s.response_complete() {
+                s.state = StreamState::Closed;
+                let _ = write_frame_parts(
+                    &mut st_ref.conn.tls,
+                    F_RST_STREAM,
+                    0,
+                    id,
+                    &ERR_NO_ERROR.to_be_bytes(),
+                );
+                break;
+            }
+            let budget = s.send_budget(&st_ref.conn.conn_send_window);
+            if budget <= 0 || st_ref.conn.tls.0.len() >= OUT_HIGH_WATER {
+                st = w.wait(c, st, id)?;
+                continue;
+            }
+            let n = next_data_chunk_size(limit, budget, body.len() - off);
+            let last = off + n == body.len();
+            let flags = if last { FLAG_END_STREAM } else { 0 };
+            let _ = write_frame_parts(
+                &mut st_ref.conn.tls,
+                F_DATA,
+                flags,
+                id,
+                &body[off..off + n],
+            );
+            st_ref.conn.conn_send_window.consume(n);
+            s.send_window.consume(n);
+            s.state = s.state.send_data(last).map_err(StreamFail::local)?;
+            off += n;
+            w.touch();
+            st = c.flush_relock(st);
+        }
+        c.flush(st);
+        Ok(())
+    }
+
+    /// Wait for the final response head: its status and regular header fields.
+    fn wait_head(
+        &self,
+        w: &mut Waiter,
+    ) -> std::result::Result<(u16, Vec<(String, String)>), StreamFail> {
+        let c = &*self.conn.conn;
+        let mut st = c.lock();
+        loop {
+            if let Some(s) = st.conn.streams.get(&self.id) {
+                if s.final_status.is_some() && s.response_headers.is_some() {
+                    return split_response_head(s.response_headers.clone())
+                        .map_err(StreamFail::local);
+                }
+            }
+            if let Some(f) = st.failure_of(self.id) {
+                return Err(f);
+            }
+            st = w.wait(c, st, self.id)?;
+        }
+    }
+
+    /// The next piece of the response body of a `queue_mode` stream, `None` at
+    /// its end. Taking a piece is what grants its bytes back to the peer.
+    /// Data that has arrived is handed out before a failure of the connection
+    /// is reported, so a complete response survives the connection.
+    fn next_chunk(&self, w: &mut Waiter) -> std::result::Result<Option<Vec<u8>>, StreamFail> {
+        let c = &*self.conn.conn;
+        let id = self.id;
+        let mut st = c.lock();
+        loop {
+            let st_ref = &mut *st;
+            if let Some(s) = st_ref.conn.streams.get_mut(&id) {
+                if let Some(chunk) = s.queue.pop_front() {
+                    if !s.end_stream_recv {
+                        if let Some(inc) = s.recv_window.credit(chunk.len()) {
+                            let _ = write_frame(&mut st_ref.conn.tls, &window_update_frame(id, inc));
+                            c.flush(st);
+                        }
+                    }
+                    return Ok(Some(chunk));
+                }
+                if s.response_complete() {
+                    return Ok(None);
+                }
+            }
+            if let Some(f) = st.failure_of(id) {
+                return Err(f);
+            }
+            st = w.wait(c, st, id)?;
+        }
+    }
+
+    /// Wait for the whole response of a buffered stream and take it.
+    fn wait_complete(&self, w: &mut Waiter) -> std::result::Result<Stream, StreamFail> {
+        let c = &*self.conn.conn;
+        let id = self.id;
+        let mut st = c.lock();
+        loop {
+            if st
+                .conn
+                .streams
+                .get(&id)
+                .is_some_and(Stream::response_complete)
+            {
+                if let Some(s) = st.conn.streams.remove(&id) {
+                    if s.state != StreamState::Closed {
+                        // Answered in full before our side was closed.
+                        let _ = write_frame_parts(
+                            &mut st.conn.tls,
+                            F_RST_STREAM,
+                            0,
+                            id,
+                            &ERR_NO_ERROR.to_be_bytes(),
+                        );
+                    }
+                    c.cv.notify_all(); // a slot is free
+                    c.flush(st);
+                    return Ok(s);
+                }
+            }
+            if let Some(f) = st.failure_of(id) {
+                return Err(f);
+            }
+            st = w.wait(c, st, id)?;
+        }
+    }
+
+    /// A whole buffered exchange: body out, response in.
+    fn exchange_buffered(
+        &self,
+        req: &Request,
+        trace: &mut dyn Write,
+    ) -> std::result::Result<Response, StreamFail> {
+        let mut w = Waiter::new(self.limits);
+        if !req.body.is_empty() {
+            self.upload(&req.body, &mut w)?;
+            let _ = writeln!(trace, "* uploading {} body bytes", req.body.len());
+        }
+        let stream = self.wait_complete(&mut w)?;
+        let mut resp = build_response_from_stream(stream, req.decompress, trace)
+            .map_err(StreamFail::local)?;
+        resp.tls = self.conn.tls_info();
+        Ok(resp)
+    }
+
+    /// A whole exchange with the response body written to `sink` as it
+    /// arrives. `started` is set once the response head is in: from then on
+    /// the caller has seen part of the response and the request is not
+    /// re-sent.
+    fn exchange_to_sink(
+        &self,
+        req: &Request,
+        sink: &mut dyn Write,
+        on_head: Option<crate::http::HeadObserver<'_>>,
+        started: &mut bool,
+        trace: &mut dyn Write,
+    ) -> std::result::Result<Response, StreamFail> {
+        let mut w = Waiter::new(self.limits);
+        if !req.body.is_empty() {
+            self.upload(&req.body, &mut w)?;
+        }
+        let (status, headers) = self.wait_head(&mut w)?;
+        *started = true;
+        if let Some(obs) = on_head {
+            obs(&crate::http::ResponseHead {
+                status,
+                reason: String::new(),
+                version: "HTTP/2".to_string(),
+                headers: headers.clone(),
+            });
+        }
+        trace_response_head(trace, "", status, &headers);
+        // A content-encoded body is held back and decoded whole at the end,
+        // as on the unshared path (see `Connection::process_data`); anything
+        // else goes straight through.
+        let encoded = headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"));
+        let mut held: Vec<u8> = Vec::new();
+        let mut total = 0u64;
+        while let Some(chunk) = self.next_chunk(&mut w)? {
+            total += chunk.len() as u64;
+            if !encoded {
+                sink.write_all(&chunk)
+                    .map_err(|e| StreamFail::local(Error::Io(e)))?;
+            } else if held.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(StreamFail::local(Error::BadResponse(
+                    "response body exceeds size limit".into(),
+                )));
+            } else {
+                held.extend_from_slice(&chunk);
+            }
+        }
+        let _ = writeln!(trace, "* Received {total} body bytes (streamed)");
+        let (headers, body) = crate::http::maybe_decode_body(headers, held, req.decompress, trace)
+            .map_err(StreamFail::local)?;
+        if !body.is_empty() {
+            sink.write_all(&body)
+                .map_err(|e| StreamFail::local(Error::Io(e)))?;
+        }
+        Ok(Response {
+            status,
+            reason: String::new(),
+            version: "HTTP/2".to_string(),
+            headers,
+            body: Vec::new(),
+            timing: crate::http::Timing::default(),
+            final_url: String::new(),
+            tls: self.conn.tls_info(),
+        })
+    }
+}
+
+/// How a shared connection is dialed.
+type Dialer<'a> = &'a dyn Fn(&Request, &mut dyn Write) -> Result<Arc<ConnHandle>>;
+
+/// Where a request finds its shared connection: the pool to look in and the
+/// way to dial when the pool has none. A parameter so the tests can run the
+/// same code against a pool of their own.
+#[derive(Clone, Copy)]
+struct Via<'a> {
+    pool: &'a Arc<SharedPool>,
+    dial: Dialer<'a>,
+}
+
+/// The process-wide pool and the real dialer.
+fn global_via() -> Via<'static> {
+    Via {
+        pool: global_pool(),
+        dial: &dial_shared,
+    }
+}
+
+/// Whether shared connections can be used at all: each needs a thread. Probed
+/// once; where threads cannot be started, every request takes the unshared
+/// path (one connection per request, driven by the caller).
+fn shared_available() -> bool {
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("rsurl-h2-probe".into())
+            .spawn(|| {})
+            .is_ok()
+    })
+}
+
+/// Dial a connection to share: TCP → TLS (ALPN=h2) → preface, plus the reader
+/// thread. The dialing request's cancellation hook covers only the dial: once
+/// the connection is up a cancelled request resets its stream, not the socket
+/// other requests are using.
+fn dial_shared(req: &Request, trace: &mut dyn Write) -> Result<Arc<ConnHandle>> {
+    #[cfg(test)]
+    if let Some(conn) = test_h2c::dial(req) {
+        return conn;
+    }
+    let d = dial_h2_tls(req, trace)?;
+    let no_clone = || Error::Io(io::Error::other("http2: cannot duplicate the socket handle"));
+    let read_sock = d.spare.ok_or_else(no_clone)?;
+    let shut_sock = read_sock.try_clone().map_err(|_| no_clone())?;
+    // The reader thread waits on an idle connection for as long as it is
+    // pooled; each request applies its own timeouts while it waits.
+    read_sock.set_read_timeout(None)?;
+    let io = TlsIo {
+        tls: d.tls.into_concurrent(Box::new(read_sock)),
+        sock: shut_sock,
+    };
+    let mut conn = Connection::new(OutBuf(Vec::new()), req.h2_recv_window)?;
+    conn.tls_info = Some(d.tls_info);
+    conn.dial_timing = d.timing;
+    drop(d.cancel_guard);
+    ConnHandle::spawn(Box::new(io), conn)
+}
+
+/// A stream opened for a request, and where its connection came from.
+struct Acquired {
+    stream: StreamHandle,
+    /// The connection was already in the pool (so it may have gone stale).
+    reused: bool,
+    /// The connection is in the pool.
+    pooled: bool,
+}
+
+impl Acquired {
+    /// The `-v` line saying what became of the connection.
+    fn trace_fate(&self, trace: &mut dyn Write) {
+        if self.pooled && self.stream.conn.conn.usable() {
+            let _ = writeln!(trace, "* Connection kept alive (pooled)");
+        } else {
+            let _ = writeln!(trace, "* Connection closed");
+        }
+    }
+}
+
+/// Open a stream for `req`: on a pooled connection to its origin if one has a
+/// free stream slot, else on a new connection, which is then pooled.
+///
+/// When every pooled connection is at the peer's
+/// `SETTINGS_MAX_CONCURRENT_STREAMS`, another connection is opened, up to the
+/// pool's per-origin cap; at the cap the request waits for a slot instead
+/// (bounded by its inactivity timeout). `fresh_only` skips the pool lookup —
+/// the retry after a stale pooled connection failed. A request that is not
+/// `eligible` neither looks in the pool nor leaves its connection there.
+fn acquire_stream(
+    via: Via<'_>,
+    req: &Request,
+    eligible: bool,
+    fresh_only: bool,
+    queue_mode: bool,
+    trace: &mut dyn Write,
+) -> Result<Acquired> {
+    let Via { pool, dial } = via;
+    let key = &PoolKey::from_request(req);
+    let give_up = req.read_timeout.map(|d| Instant::now() + d);
+    while eligible && !fresh_only {
+        let conns = pool.snapshot(key);
+        let mut busy = None;
+        for c in &conns {
+            match c.start_stream(req, queue_mode, true, trace) {
+                Ok(stream) => {
+                    return Ok(Acquired {
+                        stream,
+                        reused: true,
+                        pooled: true,
+                    })
+                }
+                Err(StartErr::Busy) => busy = busy.or(Some(c)),
+                Err(StartErr::Unusable) => pool.remove(key, &c.conn),
+                Err(StartErr::Fatal(e)) => return Err(e),
+            }
+        }
+        let Some(busy) = busy else { break };
+        if pool.len(key) < crate::pool::per_key_cap() {
+            break;
+        }
+        if give_up.is_some_and(|t| Instant::now() >= t) {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "http2: timed out waiting for a free stream",
+            )));
+        }
+        // In short slices, so a slot freed on another connection is seen too.
+        busy.wait_for_slot(Duration::from_millis(50));
+    }
+    let conn = dial(req, trace)?;
+    let stream = match conn.start_stream(req, queue_mode, false, trace) {
+        Ok(s) => s,
+        Err(StartErr::Fatal(e)) => return Err(e),
+        Err(StartErr::Busy | StartErr::Unusable) => {
+            return Err(Error::BadResponse(
+                "http2: new connection refused the request".into(),
+            ))
+        }
+    };
+    let pooled = eligible && pool.insert(key.clone(), &conn);
+    Ok(Acquired {
+        stream,
+        reused: false,
+        pooled,
+    })
+}
+
+/// [`send`] on a shared connection from `pool`.
+fn shared_send(via: Via<'_>, req: &Request, trace: &mut dyn Write) -> Result<Response> {
+    let mut fresh_only = false;
+    loop {
+        let acq = acquire_stream(via, req, true, fresh_only, false, trace)?;
+        match acq.stream.exchange_buffered(req, trace) {
+            Ok(mut resp) => {
+                if !acq.reused {
+                    apply_dial_timing(&mut resp, &acq.stream.conn.dial_timing());
+                }
+                acq.trace_fate(trace);
+                return Ok(resp);
+            }
+            Err(f) if !fresh_only && f.retryable(acq.reused, req) => {
+                // The server provably did not act on the request; otherwise a
+                // POST it processed before the failure would be sent twice.
+                let _ = writeln!(
+                    trace,
+                    "* Pooled connection unusable ({}); retrying on a fresh connection",
+                    f.err
+                );
+                fresh_only = true;
+            }
+            Err(f) => return Err(f.err),
+        }
+    }
+}
+
+/// [`send_to`] on a shared connection from `pool`.
+fn shared_send_to(
+    via: Via<'_>,
+    req: &Request,
+    sink: &mut dyn Write,
+    mut on_head: Option<crate::http::HeadObserver<'_>>,
+    trace: &mut dyn Write,
+) -> Result<Response> {
+    let mut fresh_only = false;
+    loop {
+        let acq = acquire_stream(via, req, true, fresh_only, true, trace)?;
+        let mut started = false;
+        let head: Option<crate::http::HeadObserver<'_>> = match &mut on_head {
+            Some(f) => Some(&mut **f),
+            None => None,
+        };
+        match acq
+            .stream
+            .exchange_to_sink(req, sink, head, &mut started, trace)
+        {
+            Ok(mut resp) => {
+                if !acq.reused {
+                    apply_dial_timing(&mut resp, &acq.stream.conn.dial_timing());
+                }
+                acq.trace_fate(trace);
+                return Ok(resp);
+            }
+            // Only while nothing of a response has reached the caller.
+            Err(f) if !started && !fresh_only && f.retryable(acq.reused, req) => {
+                let _ = writeln!(
+                    trace,
+                    "* Pooled connection unusable ({}); retrying on a fresh connection",
+                    f.err
+                );
+                fresh_only = true;
+            }
+            Err(f) => return Err(f.err),
+        }
+    }
+}
+
+/// The body of an HTTP/2 response, read as it arrives: what
+/// [`crate::Request::send_reader`] hands out when the connection speaks
+/// HTTP/2. It holds one stream of a connection other requests may be using at
+/// the same time; reading is what reopens the stream's flow-control window, so
+/// a body that is not read holds back only its own stream. Dropping it before
+/// the end resets that stream and leaves the connection in the pool.
+///
+/// The bytes are the DATA payloads as received — no content decoding.
+pub(crate) struct H2BodyReader {
+    /// `None` once the body has ended or failed (the stream is given back as
+    /// soon as it is of no more use, not when the reader is dropped).
+    stream: Option<StreamHandle>,
+    cur: Vec<u8>,
+    pos: usize,
+    /// The failure that ended the body, repeated on every later read.
+    failed: Option<(io::ErrorKind, String)>,
+}
+
+impl Read for H2BodyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.pos == self.cur.len() {
+            if let Some((kind, msg)) = &self.failed {
+                return Err(io::Error::new(*kind, msg.clone()));
+            }
+            let Some(stream) = &self.stream else {
+                return Ok(0);
+            };
+            // Each read waits at most the request's inactivity timeout.
+            match stream.next_chunk(&mut Waiter::new(stream.limits)) {
+                Ok(Some(chunk)) => {
+                    self.cur = chunk;
+                    self.pos = 0;
+                }
+                Ok(None) => {
+                    self.stream = None;
+                    return Ok(0);
+                }
+                Err(f) => {
+                    self.stream = None;
+                    let kind = match &f.err {
+                        Error::Io(e) => e.kind(),
+                        Error::UnexpectedEof => io::ErrorKind::UnexpectedEof,
+                        _ => io::ErrorKind::Other,
+                    };
+                    self.failed = Some((kind, f.err.to_string()));
+                }
+            }
+        }
+        let n = buf.len().min(self.cur.len() - self.pos);
+        buf[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Send `req` over HTTP/2 and return its response head with a reader over the
+/// body — the HTTP/2 side of [`crate::Request::send_reader`].
+///
+/// `Ok(None)` means HTTP/2 is not to be used for this request and the caller
+/// should take its HTTP/1.1 path: the scheme is not `https`, the version
+/// preference rules HTTP/2 out, or (when HTTP/2 is merely preferred) the
+/// server does not select `h2`. That last answer is remembered per origin for
+/// a while, so an HTTP/1.1-only server is not asked with a wasted TLS
+/// handshake on every call. With HTTP/2 required the failure to negotiate it
+/// is an error, as in [`send`].
+///
+/// A pool-eligible request shares the pooled connection, as in [`send`]. Any
+/// other gets a connection of its own, which lives as long as the reader.
+pub(crate) fn open_reader(
+    req: &Request,
+    trace: &mut dyn Write,
+) -> Result<Option<(crate::http::ResponseHead, H2BodyReader)>> {
+    use crate::http::HttpVersionPref;
+    let required = matches!(req.http_version_pref, HttpVersionPref::Http2Only);
+    let wanted = required || matches!(req.http_version_pref, HttpVersionPref::Auto);
+    if req.url.scheme != "https" || !wanted || !shared_available() {
+        return Ok(None);
+    }
+    let key = PoolKey::from_request(req);
+    if !required && no_h2::is_known(&key) {
+        return Ok(None);
+    }
+    match shared_open_reader(global_via(), req, pool_eligible(req), trace) {
+        Err(Error::H2NotNegotiated) if !required => {
+            no_h2::remember(key);
+            let _ = writeln!(
+                trace,
+                "* ALPN: server did not select h2, falling back to HTTP/1.1"
+            );
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
+/// [`open_reader`] on a shared connection from `pool`.
+fn shared_open_reader(
+    via: Via<'_>,
+    req: &Request,
+    eligible: bool,
+    trace: &mut dyn Write,
+) -> Result<(crate::http::ResponseHead, H2BodyReader)> {
+    let mut fresh_only = false;
+    loop {
+        let acq = acquire_stream(via, req, eligible, fresh_only, true, trace)?;
+        let mut w = Waiter::new(acq.stream.limits);
+        let head = if req.body.is_empty() {
+            Ok(())
+        } else {
+            acq.stream.upload(&req.body, &mut w)
+        }
+        .and_then(|()| acq.stream.wait_head(&mut w));
+        match head {
+            Ok((status, headers)) => {
+                trace_response_head(trace, "", status, &headers);
+                let head = crate::http::ResponseHead {
+                    status,
+                    reason: String::new(),
+                    version: "HTTP/2".to_string(),
+                    headers,
+                };
+                let body = H2BodyReader {
+                    stream: Some(acq.stream),
+                    cur: Vec::new(),
+                    pos: 0,
+                    failed: None,
+                };
+                return Ok((head, body));
+            }
+            Err(f) if !fresh_only && f.retryable(acq.reused, req) => {
+                let _ = writeln!(
+                    trace,
+                    "* Pooled connection unusable ({}); retrying on a fresh connection",
+                    f.err
+                );
+                fresh_only = true;
+            }
+            Err(f) => return Err(f.err),
+        }
+    }
+}
+
+/// Origins that recently declined `h2` in ALPN, so [`open_reader`] does not
+/// spend a TLS handshake finding out again on every call.
+mod no_h2 {
+    use super::PoolKey;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// How long an answer is trusted (a server can be reconfigured).
+    const TTL: Duration = Duration::from_secs(600);
+    /// Bound on remembered origins; past it the table starts over.
+    const MAX_ENTRIES: usize = 1024;
+
+    static TABLE: OnceLock<Mutex<HashMap<PoolKey, Instant>>> = OnceLock::new();
+
+    fn table() -> std::sync::MutexGuard<'static, HashMap<PoolKey, Instant>> {
+        TABLE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn is_known(key: &PoolKey) -> bool {
+        let mut t = table();
+        match t.get(key) {
+            Some(at) if at.elapsed() < TTL => true,
+            Some(_) => {
+                t.remove(key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn remember(key: PoolKey) {
+        let mut t = table();
+        if t.len() >= MAX_ENTRIES {
+            t.clear();
+        }
+        t.insert(key, Instant::now());
+    }
+}
+
+/// [`send_multiplexed`] on a shared connection from `pool`: the pooled one for
+/// the batch's origin if it still takes streams, else a new one.
+fn shared_send_multiplexed(
+    via: Via<'_>,
+    reqs: Vec<Request>,
+    trace: &mut dyn Write,
+) -> Vec<Result<Response>> {
+    let Via { pool, dial } = via;
+    let first = &reqs[0];
+    let key = PoolKey::from_request(first);
+    let pooled = pool
+        .snapshot(&key)
+        .into_iter()
+        .find(|c| c.conn.usable());
+    let (conn, pooled) = match pooled {
+        Some(c) => {
             let _ = writeln!(
                 trace,
                 "* Reusing existing connection from pool (multiplexed)"
             );
-            let results = conn_guard.run_multiplexed(&reqs, trace);
-            // Re-pool only if every request completed without disturbing the
-            // wire (no error result) and the conn is still structurally usable.
-            let clean = results.iter().all(Result::is_ok) && conn_guard.is_usable();
-            drop(conn_guard);
-            if clean {
-                let mut guard = global_pool().lock().unwrap_or_else(|e| e.into_inner());
-                guard.release(key, arc);
-                let _ = writeln!(trace, "* Connection kept alive (pooled)");
-            } else {
-                let _ = writeln!(trace, "* Connection closed");
+            (c, true)
+        }
+        None => match dial(first, trace) {
+            Ok(c) => {
+                let pooled = pool.insert(key, &c);
+                (c, pooled)
             }
-            return results;
-        }
-        // Unusable on checkout: drop it and cold-dial below.
-        drop(conn_guard);
-        let _ = writeln!(
-            trace,
-            "* Pooled connection unusable (connection closed); reconnecting"
-        );
-    }
-
-    // Cold-dial path.
-    let (mut fresh, _cancel_guard) = match dial_h2(first, trace) {
-        Ok(c) => c,
-        Err(e) => {
-            // The shared handshake failed (e.g. ALPN didn't select h2). Fall
-            // back to sequential `send` so each request gets the standard
-            // h2→h1.1 negotiation rather than failing the whole batch.
-            let _ = writeln!(
-                trace,
-                "* HTTP/2 connection for multiplexing failed ({e}); issuing requests sequentially"
-            );
-            return reqs.into_iter().map(|r| send(r, trace)).collect();
-        }
+            Err(e) => {
+                // The shared handshake failed (e.g. ALPN didn't select h2).
+                // Fall back to sequential `send` so each request gets the
+                // standard h2→h1.1 negotiation rather than failing the batch.
+                let _ = writeln!(
+                    trace,
+                    "* HTTP/2 connection for multiplexing failed ({e}); issuing requests sequentially"
+                );
+                return reqs.into_iter().map(|r| send(r, trace)).collect();
+            }
+        },
     };
-    let results = fresh.run_multiplexed(&reqs, trace);
-    let clean = results.iter().all(Result::is_ok) && fresh.is_usable();
-    if clean {
-        let arc = Arc::new(Mutex::new(fresh));
-        let mut guard = global_pool().lock().unwrap_or_else(|e| e.into_inner());
-        guard.release(key, arc);
+    let results = run_shared_multiplexed(&conn, &reqs, trace);
+    if pooled && conn.conn.usable() {
         let _ = writeln!(trace, "* Connection kept alive (pooled)");
     } else {
         let _ = writeln!(trace, "* Connection closed");
     }
     results
+}
+
+/// Run `reqs` concurrently on one shared connection, from this one thread,
+/// returning one result per request in the order of `reqs`.
+///
+/// - A stream is opened per request while the peer's
+///   `SETTINGS_MAX_CONCURRENT_STREAMS` leaves a slot free (other requests may
+///   be using the connection too); the rest wait their turn. Each opened
+///   stream has its HEADERS written at once and its body staged.
+/// - Each time the thread is woken it sends what request-body DATA the windows
+///   allow, across all its streams (so one stalled upload does not hold up the
+///   others), collects the responses that have completed and starts queued
+///   requests in the slots they free.
+/// - A stream that fails alone (RST_STREAM, a malformed response) fails only
+///   its request. A GOAWAY fails the requests above its last-stream-id and
+///   every request not yet started; the lower ones finish. A dead connection
+///   fails everything outstanding.
+fn run_shared_multiplexed(
+    handle: &Arc<ConnHandle>,
+    reqs: &[Request],
+    trace: &mut dyn Write,
+) -> Vec<Result<Response>> {
+    let c = &*handle.conn;
+    let tls_info = handle.tls_info();
+    // Per-request slot: `None` while in flight or queued.
+    let mut results: Vec<Option<Result<Response>>> = (0..reqs.len()).map(|_| None).collect();
+    // Live stream id -> request index.
+    let mut id_to_idx: HashMap<u32, usize> = HashMap::new();
+    // Indices not yet started, in order.
+    let mut queue: VecDeque<usize> = (0..reqs.len()).collect();
+    let mut w = Waiter::new(Limits::of(&reqs[0]));
+
+    let mut st = c.lock();
+    loop {
+        // Trace lines are collected here and written once the lock is
+        // released: `trace` is the caller's and may block.
+        let mut tbuf: Vec<u8> = Vec::new();
+
+        // Collect what has completed or failed.
+        let mut done: Vec<(usize, u32, Stream)> = Vec::new();
+        let mut ids: Vec<u32> = id_to_idx.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let complete = st
+                .conn
+                .streams
+                .get(&id)
+                .is_some_and(Stream::response_complete);
+            if complete {
+                let (Some(s), Some(idx)) = (st.conn.streams.remove(&id), id_to_idx.remove(&id))
+                else {
+                    continue;
+                };
+                if s.state != StreamState::Closed {
+                    // Complete response before our body was fully sent
+                    // (§8.1): stop sending the rest; the response stands.
+                    let _ = write_frame_parts(
+                        &mut st.conn.tls,
+                        F_RST_STREAM,
+                        0,
+                        id,
+                        &ERR_NO_ERROR.to_be_bytes(),
+                    );
+                }
+                done.push((idx, id, s));
+            } else if let Some(f) = st.failure_of(id) {
+                st.reset_stream(id, ERR_CANCEL);
+                st.failures.remove(&id);
+                if let Some(idx) = id_to_idx.remove(&id) {
+                    results[idx] = Some(Err(f.err));
+                }
+            }
+        }
+
+        if let Some(e) = &st.dead {
+            // In-flight streams were failed above; nothing queued can start.
+            for idx in queue.drain(..) {
+                results[idx] = Some(Err(clone_error(e)));
+            }
+        } else {
+            // Start queued requests in whatever slots are free, then send
+            // what body DATA the windows (and the output buffer) allow.
+            st.conn
+                .start_queued(&mut queue, &mut id_to_idx, &mut results, reqs, &mut tbuf);
+            let room = OUT_HIGH_WATER.saturating_sub(st.conn.tls.0.len());
+            if room > 0 {
+                if let Err(e) = st.conn.pump_pending_sends(room, &mut tbuf) {
+                    for (id, idx) in id_to_idx.drain() {
+                        st.reset_stream(id, ERR_CANCEL);
+                        results[idx] = Some(Err(clone_error(&e)));
+                    }
+                }
+            }
+        }
+
+        // Anything to do with the lock released? Then do it and look again:
+        // the wait below must follow the checks above with the lock held.
+        let unsent = !st.conn.tls.0.is_empty() && !st.flushing;
+        if !done.is_empty() || !tbuf.is_empty() || unsent {
+            if !done.is_empty() || unsent {
+                w.touch();
+            }
+            c.cv.notify_all(); // slots may have come free
+            c.flush(st);
+            let _ = trace.write_all(&tbuf);
+            for (idx, id, stream) in done {
+                let mut built = build_response_from_stream_labelled(
+                    stream,
+                    Some(id),
+                    reqs[idx].decompress,
+                    trace,
+                );
+                if let Ok(resp) = &mut built {
+                    resp.tls = tls_info.clone();
+                }
+                results[idx] = Some(built);
+            }
+            st = c.lock();
+            continue;
+        }
+
+        if results.iter().all(Option::is_some) {
+            break;
+        }
+        // The batch shares one inactivity timeout, restarted whenever any of
+        // its streams moves.
+        let sig = |st: &SharedState| -> Vec<(u64, u32, i64)> {
+            id_to_idx.keys().map(|id| st.progress_of(*id)).collect()
+        };
+        let before = sig(&st);
+        match w.wait(c, st, 0) {
+            Ok(guard) => {
+                st = guard;
+                if sig(&st) != before {
+                    w.touch();
+                }
+            }
+            Err(f) => {
+                st = c.lock();
+                for (id, idx) in id_to_idx.drain() {
+                    st.reset_stream(id, ERR_CANCEL);
+                    st.failures.remove(&id);
+                    results[idx] = Some(Err(clone_error(&f.err)));
+                }
+                for idx in queue.drain(..) {
+                    results[idx] = Some(Err(clone_error(&f.err)));
+                }
+                break;
+            }
+        }
+    }
+    // Nothing of ours may stay on the connection.
+    for (id, _) in id_to_idx.drain() {
+        st.reset_stream(id, ERR_CANCEL);
+        st.failures.remove(&id);
+    }
+    c.cv.notify_all();
+    c.flush(st);
+    collect_results(results)
+}
+
+
+/// Test-only: lets the public entry points reach an in-process cleartext
+/// HTTP/2 server. The TLS test server does not speak ALPN, and its CA is not
+/// one a pool-eligible request trusts, so the pooled paths could not be
+/// exercised end to end otherwise. A test registers its server's port; a
+/// shared-connection dial to that port then connects with plain TCP and skips
+/// TLS, and everything above the transport is the production code.
+#[cfg(test)]
+mod test_h2c {
+    use super::*;
+
+    static PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+    pub(super) fn register(port: u16) {
+        PORTS.lock().unwrap_or_else(|e| e.into_inner()).push(port);
+    }
+
+    /// Cleartext TCP as a shared connection's transport.
+    struct PlainIo(TcpStream);
+
+    impl H2Io for PlainIo {
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            (&self.0).read(buf)
+        }
+        fn write_all(&self, data: &[u8]) -> io::Result<()> {
+            (&self.0).write_all(data)
+        }
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn shutdown(&self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// `Some` if `req` targets a registered port: the dialed connection.
+    pub(super) fn dial(req: &Request) -> Option<Result<Arc<ConnHandle>>> {
+        let port = req.url.port;
+        if !PORTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&port)
+        {
+            return None;
+        }
+        Some(dial_plain(port, req.h2_recv_window))
+    }
+
+    pub(super) fn dial_plain(port: u16, recv_window: u32) -> Result<Arc<ConnHandle>> {
+        let sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_nodelay(true)?;
+        let conn = Connection::new(OutBuf(Vec::new()), recv_window)?;
+        ConnHandle::spawn(Box::new(PlainIo(sock)), conn)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5573,6 +6975,8 @@ mod tests {
             made_progress: false,
             tls_info: None,
             dial_timing: crate::http::Timing::default(),
+            stream_err: None,
+            orphan_headers: None,
         }
     }
 
@@ -5624,7 +7028,7 @@ mod tests {
             final_url: String::new(),
             tls: None,
         };
-        apply_dial_timing(&mut resp, &conn);
+        apply_dial_timing(&mut resp, &conn.dial_timing);
         assert_eq!(resp.timing.namelookup, Some(Duration::from_millis(1)));
         assert_eq!(resp.timing.connect, Some(Duration::from_millis(2)));
         assert_eq!(resp.timing.appconnect, Some(Duration::from_millis(3)));
@@ -6192,14 +7596,9 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Connection pool. All pool tests use `PoolInner::<FakeTls>` built
-    // directly — they do NOT touch the process-global `POOL` static, so they
-    // are isolated from one another and from any production code.
+    // Connection pool key. (The pool itself is exercised with real
+    // connections in the "shared connections" tests at the end.)
     // -----------------------------------------------------------------
-
-    fn fake_arc_conn() -> Arc<Mutex<Connection<FakeTls>>> {
-        Arc::new(Mutex::new(fake_conn()))
-    }
 
     fn url_key(url: &str) -> PoolKey {
         let req = Request::new("GET", url).unwrap();
@@ -6218,76 +7617,6 @@ mod tests {
 
         let d = url_key("https://other.example/a");
         assert_ne!(a, d, "host differs");
-    }
-
-    #[test]
-    fn pool_checkout_empty_returns_none() {
-        let mut pool: PoolInner<FakeTls> = PoolInner::new();
-        let k = url_key("https://example.com/");
-        assert!(pool.checkout(&k).is_none());
-    }
-
-    #[test]
-    fn pool_release_then_checkout_returns_same_conn() {
-        // Release one Arc, check it back out, assert it's the same allocation.
-        let mut pool: PoolInner<FakeTls> = PoolInner::new();
-        let k = url_key("https://example.com/");
-        let arc = fake_arc_conn();
-        let raw_in = Arc::as_ptr(&arc) as usize;
-        pool.release(k.clone(), arc);
-
-        let got = pool.checkout(&k).expect("checkout after release");
-        let raw_out = Arc::as_ptr(&got) as usize;
-        assert_eq!(raw_in, raw_out, "pool returned a different Arc");
-
-        // Bucket should have been removed once empty.
-        assert!(pool.checkout(&k).is_none());
-    }
-
-    #[test]
-    fn pool_per_key_cap_drops_overflow() {
-        // Release per_key_cap + 2 conns to a single key; only CAP survive.
-        // Serialized with the other cap tests; defaults restored first.
-        let _g = crate::pool::CAP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::pool::configure(4, 32);
-        let cap = crate::pool::per_key_cap();
-        let mut pool: PoolInner<FakeTls> = PoolInner::new();
-        let k = url_key("https://example.com/");
-        for _ in 0..(cap + 2) {
-            pool.release(k.clone(), fake_arc_conn());
-        }
-        let mut popped = 0;
-        while pool.checkout(&k).is_some() {
-            popped += 1;
-        }
-        assert_eq!(popped, cap);
-    }
-
-    #[test]
-    fn pool_global_cap_drops_overflow() {
-        // Spread releases across many distinct keys so the per-key cap
-        // never bites — only the global cap can.
-        let _g = crate::pool::CAP_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        crate::pool::configure(4, 32);
-        let cap = crate::pool::global_cap();
-        let mut pool: PoolInner<FakeTls> = PoolInner::new();
-        for i in 0..(cap * 2) {
-            let k = url_key(&format!("https://h{i}.example/"));
-            pool.release(k, fake_arc_conn());
-        }
-        assert!(
-            pool.total_len() <= cap,
-            "pool grew past global cap: {} > {}",
-            pool.total_len(),
-            cap
-        );
-        // And we should be exactly at the cap (we never evict, so we should
-        // have stopped accepting at the global cap).
-        assert_eq!(pool.total_len(), cap);
     }
 
     #[test]
@@ -6787,14 +8116,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------
-    // Concurrent multiplexing (`run_multiplexed`).
-    //
-    // These drive several requests over one `Connection<FakeTls>` whose
-    // inbound wire is pre-seeded with interleaved server frames, then assert
-    // each request's `Response` is demultiplexed back to the right slot.
-    // -----------------------------------------------------------------
-
     /// Synthesize an RST_STREAM frame for `id` carrying `code`.
     fn synth_rst(id: u32, code: u32) -> Frame {
         Frame {
@@ -6803,283 +8124,6 @@ mod tests {
             stream_id: id,
             payload: code.to_be_bytes().to_vec(),
         }
-    }
-
-    #[test]
-    fn multiplex_two_requests_demuxes_interleaved_frames() {
-        // Two GET requests → streams 1 and 3. Seed the server's frames
-        // INTERLEAVED across the two streams: h1-headers, h3-headers,
-        // h1-data-part, h3-data(END), h1-data-rest(END). The driver must route
-        // each fragment to its own stream and return the right body to the
-        // right request regardless of interleave order.
-        let inbound = vec![
-            synth_status_200_headers(1, false),
-            synth_status_200_headers(3, false),
-            synth_data(1, b"one-", false),
-            synth_data(3, b"THREE", true),
-            synth_data(1, b"part", true),
-        ];
-        let mut conn = fake_conn_with_inbound(&inbound);
-
-        let reqs = vec![
-            h2_get("https://example.com/a"),
-            h2_get("https://example.com/b"),
-        ];
-        let results = conn.run_multiplexed(&reqs, &mut std::io::sink());
-        assert_eq!(results.len(), 2);
-
-        let r0 = results[0].as_ref().expect("req 0 ok");
-        let r1 = results[1].as_ref().expect("req 1 ok");
-        assert_eq!(r0.status, 200);
-        assert_eq!(r0.body, b"one-part", "stream 1 body");
-        assert_eq!(r1.status, 200);
-        assert_eq!(r1.body, b"THREE", "stream 3 body");
-
-        // Both HEADERS the client wrote went out on streams 1 and 3.
-        let header_ids: Vec<u32> = drain_wire_out(&conn)
-            .into_iter()
-            .filter(|f| f.typ == F_HEADERS)
-            .map(|f| f.stream_id)
-            .collect();
-        assert_eq!(header_ids, vec![1, 3]);
-        // The streams were reaped.
-        assert!(conn.streams.is_empty());
-    }
-
-    #[test]
-    fn multiplex_reversed_interleave_still_demuxes() {
-        // Same as above but the server completes stream 3 entirely before it
-        // even opens stream 1's body — order independence.
-        let inbound = vec![
-            synth_status_200_headers(3, false),
-            synth_data(3, b"bbb", true),
-            synth_status_200_headers(1, false),
-            synth_data(1, b"aaaa", true),
-        ];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        let reqs = vec![
-            h2_get("https://example.com/a"),
-            h2_get("https://example.com/b"),
-        ];
-        let results = conn.run_multiplexed(&reqs, &mut std::io::sink());
-        assert_eq!(results[0].as_ref().unwrap().body, b"aaaa");
-        assert_eq!(results[1].as_ref().unwrap().body, b"bbb");
-    }
-
-    #[test]
-    fn multiplex_queues_third_request_at_max_concurrent_two() {
-        // MAX_CONCURRENT_STREAMS = 2: only streams 1 and 3 may be open at once.
-        // The third request must wait until one of the first two completes,
-        // then open on stream 5. We seed the responses so stream 1 finishes
-        // first (freeing a slot for stream 5), then 3, then 5.
-        let inbound = vec![
-            // Stream 1 completes first.
-            synth_status_200_headers(1, false),
-            synth_data(1, b"first", true),
-            // Then stream 3.
-            synth_status_200_headers(3, false),
-            synth_data(3, b"second", true),
-            // Stream 5 (the queued one) only opens after 1 frees a slot.
-            synth_status_200_headers(5, false),
-            synth_data(5, b"third", true),
-        ];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        conn.peer.max_concurrent_streams = 2;
-
-        let reqs = vec![
-            h2_get("https://example.com/1"),
-            h2_get("https://example.com/2"),
-            h2_get("https://example.com/3"),
-        ];
-        let results = conn.run_multiplexed(&reqs, &mut std::io::sink());
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].as_ref().unwrap().body, b"first");
-        assert_eq!(results[1].as_ref().unwrap().body, b"second");
-        assert_eq!(results[2].as_ref().unwrap().body, b"third");
-
-        // The client must have written HEADERS on streams 1, 3 first, and
-        // only later on 5 — i.e. no more than two were open before stream 1
-        // completed. We assert the *order* of HEADERS writes: 1, 3, then 5.
-        let header_ids: Vec<u32> = drain_wire_out(&conn)
-            .into_iter()
-            .filter(|f| f.typ == F_HEADERS)
-            .map(|f| f.stream_id)
-            .collect();
-        assert_eq!(
-            header_ids,
-            vec![1, 3, 5],
-            "stream 5 must be opened only after a slot freed"
-        );
-    }
-
-    #[test]
-    fn multiplex_one_stream_rst_others_succeed() {
-        // Stream 1 is reset by the server; stream 3 completes normally. The
-        // reset request gets an Err, the other its Response — the RST must not
-        // kill the whole batch.
-        let inbound = vec![
-            synth_status_200_headers(3, false),
-            synth_rst(1, 0x8), // CANCEL
-            synth_data(3, b"alive", true),
-        ];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        let reqs = vec![
-            h2_get("https://example.com/doomed"),
-            h2_get("https://example.com/ok"),
-        ];
-        let results = conn.run_multiplexed(&reqs, &mut std::io::sink());
-        assert_eq!(results.len(), 2);
-        assert!(
-            matches!(results[0], Err(Error::BadResponse(_))),
-            "reset stream must yield an error, got {:?}",
-            results[0]
-        );
-        let ok = results[1].as_ref().expect("stream 3 should succeed");
-        assert_eq!(ok.body, b"alive");
-    }
-
-    #[test]
-    fn multiplex_flow_control_no_head_of_line_block() {
-        // A tiny INITIAL_WINDOW_SIZE (4 octets) forces request bodies to be
-        // split. Two POSTs with 10-byte bodies each: stream 1 can only put 4
-        // bytes out before stalling, but stream 3 must still make progress (and
-        // vice versa) — the non-blocking pump interleaves them. After the
-        // server grants WINDOW_UPDATEs, both bodies finish and both responses
-        // come back.
-        let mut req1 = Request::new("POST", "https://example.com/u1").unwrap();
-        req1.body = (0..10u8).collect();
-        let mut req3 = Request::new("POST", "https://example.com/u3").unwrap();
-        req3.body = (100..110u8).collect();
-
-        // Inbound: first the per-stream WINDOW_UPDATEs that unblock the bodies
-        // (interleaved across both streams), then the responses. The driver
-        // pumps sends after each inbound frame, so the grants let both bodies
-        // drain without one blocking the other.
-        let inbound = vec![
-            window_update_frame(1, 6),  // stream 1: 4 + 6 = 10 → done
-            window_update_frame(3, 6),  // stream 3: 4 + 6 = 10 → done
-            window_update_frame(0, 12), // conn: enough for both remainders
-            synth_status_200_headers(1, false),
-            synth_data(1, b"r1", true),
-            synth_status_200_headers(3, false),
-            synth_data(3, b"r3", true),
-        ];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        // Small per-stream send window; conn window large enough initially for
-        // the first 4+4 octets (8 < 65535).
-        conn.peer.initial_window_size = 4;
-
-        let reqs = vec![req1.clone(), req3.clone()];
-        let results = conn.run_multiplexed(&reqs, &mut std::io::sink());
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].as_ref().unwrap().body, b"r1");
-        assert_eq!(results[1].as_ref().unwrap().body, b"r3");
-
-        // Verify both bodies went out fully and interleaved: the first DATA on
-        // each stream was 4 bytes (the initial window), proving neither waited
-        // for the other to finish before starting.
-        let data: Vec<Frame> = drain_wire_out(&conn)
-            .into_iter()
-            .filter(|f| f.typ == F_DATA)
-            .collect();
-        // Reassemble per-stream payloads and confirm completeness.
-        let mut s1 = Vec::new();
-        let mut s3 = Vec::new();
-        for f in &data {
-            if f.stream_id == 1 {
-                s1.extend_from_slice(&f.payload);
-            } else if f.stream_id == 3 {
-                s3.extend_from_slice(&f.payload);
-            }
-        }
-        assert_eq!(s1, req1.body);
-        assert_eq!(s3, req3.body);
-        // The first chunk on stream 1 was capped to the 4-octet window.
-        let first_s1 = data.iter().find(|f| f.stream_id == 1).unwrap();
-        assert_eq!(
-            first_s1.payload.len(),
-            4,
-            "stream 1 first DATA capped to window"
-        );
-        let first_s3 = data.iter().find(|f| f.stream_id == 3).unwrap();
-        assert_eq!(
-            first_s3.payload.len(),
-            4,
-            "stream 3 first DATA capped to window"
-        );
-    }
-
-    #[test]
-    fn multiplex_goaway_fails_high_streams_lower_completes() {
-        // MAX_CONCURRENT_STREAMS=3 so streams 1, 3, 5 all open up front.
-        // The server completes stream 1, then sends GOAWAY(last-stream-id=3):
-        // stream 3 may still finish, but stream 5 (id > 3) is abandoned and
-        // must fail. Stream 1 already completed.
-        let mut goaway_payload = Vec::new();
-        goaway_payload.extend_from_slice(&3u32.to_be_bytes()); // last-stream-id = 3
-        goaway_payload.extend_from_slice(&0u32.to_be_bytes()); // NO_ERROR
-        let goaway = Frame {
-            typ: F_GOAWAY,
-            flags: 0,
-            stream_id: 0,
-            payload: goaway_payload,
-        };
-        let inbound = vec![
-            synth_status_200_headers(1, false),
-            synth_data(1, b"one", true),
-            goaway,
-            synth_status_200_headers(3, false),
-            synth_data(3, b"three", true),
-        ];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        conn.peer.max_concurrent_streams = 3;
-
-        let reqs = vec![
-            h2_get("https://example.com/1"),
-            h2_get("https://example.com/3"),
-            h2_get("https://example.com/5"),
-        ];
-        let results = conn.run_multiplexed(&reqs, &mut std::io::sink());
-        assert_eq!(results.len(), 3);
-        assert_eq!(
-            results[0].as_ref().unwrap().body,
-            b"one",
-            "stream 1 completes"
-        );
-        assert_eq!(
-            results[1].as_ref().unwrap().body,
-            b"three",
-            "stream 3 (<= last-stream-id) completes"
-        );
-        assert!(
-            matches!(results[2], Err(Error::BadResponse(_))),
-            "stream 5 (> last-stream-id) must be abandoned, got {:?}",
-            results[2]
-        );
-    }
-
-    #[test]
-    fn multiplex_verbose_trace_labels_streams() {
-        // The -v trace must label request/response lines per stream id so the
-        // interleaved output stays readable.
-        let inbound = vec![
-            synth_status_200_headers(1, false),
-            synth_data(1, b"x", true),
-            synth_status_200_headers(3, false),
-            synth_data(3, b"y", true),
-        ];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        let reqs = vec![
-            h2_get("https://example.com/a"),
-            h2_get("https://example.com/b"),
-        ];
-        let mut trace: Vec<u8> = Vec::new();
-        let _ = conn.run_multiplexed(&reqs, &mut trace);
-        let t = String::from_utf8(trace).unwrap();
-        assert!(t.contains("> [stream 1] GET /a HTTP/2"), "trace:\n{t}");
-        assert!(t.contains("> [stream 3] GET /b HTTP/2"), "trace:\n{t}");
-        assert!(t.contains("< [stream 1] HTTP/2 200"), "trace:\n{t}");
-        assert!(t.contains("< [stream 3] HTTP/2 200"), "trace:\n{t}");
     }
 
     #[test]
@@ -7399,52 +8443,58 @@ mod tests {
     }
 
     #[test]
-    fn goaway_below_our_stream_fails_fast_and_is_retryable() {
+    fn goaway_below_our_stream_fails_fast() {
         let inbound = vec![goaway_frame(0)];
         let mut conn = fake_conn_with_inbound(&inbound);
         let req = h2_request_with_body(b"pay".to_vec());
-        let first = conn.next_stream_id;
         let err = run_one_request(&mut conn, &req, &mut std::io::sink()).unwrap_err();
         assert!(err.to_string().contains("GOAWAY"), "{err}");
-        // Even a POST is safe to retry: the server promised not to process it.
-        assert!(pooled_failure_retryable(&conn, first, &req, &err));
     }
 
     #[test]
-    fn pooled_failure_retry_classification() {
+    fn stream_failure_retry_classification() {
         let post = h2_request_with_body(b"pay".to_vec());
         let get = h2_get("https://example.com/");
+        let conn_died = |rx_any| StreamFail {
+            err: Error::UnexpectedEof,
+            blame: Blame::Connection { rx_any },
+        };
 
-        // Connection died before anything arrived for the stream: only an
-        // idempotent request may be replayed.
-        for (req, expect) in [(&get, true), (&post, false)] {
-            let mut conn = fake_conn();
-            let first = conn.next_stream_id;
-            let err = run_one_request(&mut conn, req, &mut std::io::sink()).unwrap_err();
-            assert!(matches!(err, Error::UnexpectedEof), "{err:?}");
-            assert_eq!(pooled_failure_retryable(&conn, first, req, &err), expect);
-        }
-
+        // A reused connection died before anything arrived for the stream:
+        // only an idempotent request may be replayed.
+        assert!(conn_died(false).retryable(true, &get));
+        assert!(!conn_died(false).retryable(true, &post));
+        // A connection dialed for this very request was not stale: no replay.
+        assert!(!conn_died(false).retryable(false, &get));
         // Response already started, then the connection died: never replay.
-        let inbound = vec![fields_frame(1, &[(":status", "200")], false)];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        let first = conn.next_stream_id;
-        let err = run_one_request(&mut conn, &get, &mut std::io::sink()).unwrap_err();
-        assert!(!pooled_failure_retryable(&conn, first, &get, &err));
+        assert!(!conn_died(true).retryable(true, &get));
+        // The connection failed on a protocol error, not at the transport.
+        let proto = StreamFail {
+            err: Error::BadResponse("bad frame".into()),
+            blame: Blame::Connection { rx_any: false },
+        };
+        assert!(!proto.retryable(true, &get));
 
-        // Stream reset after the server processed it: never replay a POST.
-        let inbound = vec![rst_frame(1, 0x2 /* INTERNAL_ERROR */)];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        let first = conn.next_stream_id;
-        let err = run_one_request(&mut conn, &post, &mut std::io::sink()).unwrap_err();
-        assert!(!pooled_failure_retryable(&conn, first, &post, &err));
+        // Stream reset after the server may have processed it: never replay.
+        let reset = StreamFail {
+            err: Error::BadResponse("reset".into()),
+            blame: Blame::Stream,
+        };
+        assert!(!reset.retryable(true, &get));
+        assert!(!reset.retryable(true, &post));
 
-        // REFUSED_STREAM guarantees no processing: replay is safe.
-        let inbound = vec![rst_frame(1, ERR_REFUSED_STREAM)];
-        let mut conn = fake_conn_with_inbound(&inbound);
-        let first = conn.next_stream_id;
-        let err = run_one_request(&mut conn, &post, &mut std::io::sink()).unwrap_err();
-        assert!(pooled_failure_retryable(&conn, first, &post, &err));
+        // The peer promised it did not process the request (GOAWAY above the
+        // stream, REFUSED_STREAM): even a POST is safe, on any connection.
+        let unprocessed = StreamFail {
+            err: Error::BadResponse("refused".into()),
+            blame: Blame::Unprocessed,
+        };
+        assert!(unprocessed.retryable(true, &post));
+        assert!(unprocessed.retryable(false, &post));
+
+        // Our own timeout or cancellation: never.
+        let local = StreamFail::local(Error::Cancelled);
+        assert!(!local.retryable(true, &get));
     }
 
     #[test]

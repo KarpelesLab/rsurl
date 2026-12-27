@@ -1105,10 +1105,12 @@ impl Request {
         // socket; everything else buffers the raw body and reads it back.
         let streamable = req.connector.is_direct()
             && req.proxy.is_none()
-            && !matches!(
-                req.http_version_pref,
-                HttpVersionPref::Http2Only | HttpVersionPref::Http3Only
-            )
+            && match req.http_version_pref {
+                HttpVersionPref::Http3Only => false,
+                // Forced HTTP/2 streams only where HTTP/2 exists (https).
+                HttpVersionPref::Http2Only => req.url.scheme == "https",
+                _ => true,
+            }
             && (req.url.scheme == "http" || req.url.scheme == "https");
         if !streamable {
             return buffered_body_reader(req, trace);
@@ -1117,6 +1119,31 @@ impl Request {
         let mut hops_left = req.max_redirs;
         loop {
             req.apply_aws_sigv4();
+            // HTTP/2, when the server speaks it: the body is read off a stream
+            // of the pooled connection (see `http2::open_reader`).
+            match crate::http2::open_reader(&req, trace)? {
+                Some((head, body)) => {
+                    if req.follow_redirects && is_redirect_status(head.status) {
+                        if let Some(loc) = redirect_location(&head.headers) {
+                            // Dropping the body resets what is left of it.
+                            drop(body);
+                            req = follow_redirect(req, head.status, loc, &mut hops_left, trace)?;
+                            continue;
+                        }
+                    }
+                    return Ok(BodyReader {
+                        head,
+                        inner: BodyInner::H2(body),
+                        _cancel: None,
+                    });
+                }
+                // HTTP/2 is required but cannot be streamed here.
+                None if matches!(req.http_version_pref, HttpVersionPref::Http2Only) => {
+                    return buffered_body_reader(req, trace);
+                }
+                // Not HTTP/2: stream over HTTP/1.1.
+                None => {}
+            }
             let H1Opened { head, mut body, .. } = open_h1_stream(&req, trace)?;
 
             // Follow a 3xx with a Location when redirects are enabled, draining
@@ -1991,6 +2018,8 @@ enum BodyInner {
     /// An HTTP/1.1 body streamed off its connection by the sans-IO core,
     /// whatever its framing (`Content-Length`, chunked, or connection close).
     Stream(Box<H1Stream>),
+    /// An HTTP/2 response body, read off its stream as DATA arrives.
+    H2(crate::http2::H2BodyReader),
 }
 
 impl BodyReader {
@@ -2017,6 +2046,7 @@ impl Read for BodyReader {
         match &mut self.inner {
             BodyInner::Buffered(c) => c.read(buf),
             BodyInner::Stream(s) => s.read(buf),
+            BodyInner::H2(b) => b.read(buf),
         }
     }
 }
