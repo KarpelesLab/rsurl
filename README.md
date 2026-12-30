@@ -216,6 +216,11 @@ let resp = client.get("https://example.com/")?;
 let bytes = client.transfer("ftp://ftp.example.com/pub/file")?;
 ```
 
+HTTP forward connections and HTTPS `CONNECT` tunnels through an `http://`
+proxy can be reused for the same origin, proxy endpoint, credentials and pool
+partition. A bypass via `no_proxy` uses the direct pool. Custom TLS settings
+still disable TLS connection reuse.
+
 To supply your own sockets (a pre-opened connection, an in-process pipe, a
 test double, an app-managed pool), implement `rsurl::net::Connector`:
 

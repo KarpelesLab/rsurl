@@ -1163,6 +1163,85 @@ fn plain_http_via_proxy_with_creds() {
     assert_eq!(got.as_deref(), Some("Basic YWxpY2U6aHVudGVyMg=="));
 }
 
+#[test]
+fn http_proxy_reuses_only_matching_routes() {
+    use std::sync::atomic::Ordering;
+    let origin = TestServer::start_keepalive(|r| {
+        assert!(r.header("proxy-authorization").is_none());
+        SResp::ok("direct")
+    });
+    let proxy = TestServer::start_keepalive(|r| {
+        assert!(r.path.starts_with("http://"));
+        SResp::ok(
+            r.header("proxy-authorization")
+                .unwrap_or("anonymous")
+                .to_owned(),
+        )
+    });
+    let other = TestServer::start_keepalive(|_| SResp::ok("other"));
+    let get = || Request::get(&origin.url("/")).unwrap();
+    let via = || get().proxy(&proxy.url("")).unwrap();
+    let auth = |pass| via().proxy_user("u", pass).unwrap();
+    assert_eq!(auth("p").send().unwrap().body, b"Basic dTpw");
+    assert_eq!(auth("p").send().unwrap().body, b"Basic dTpw");
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+    assert_eq!(auth("q").send().unwrap().body, b"Basic dTpx");
+    assert_eq!(via().send().unwrap().body, b"anonymous");
+    via().partition("another").send().unwrap();
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        get().proxy(&other.url("")).unwrap().send().unwrap().body,
+        b"other"
+    );
+    assert_eq!(get().send().unwrap().body, b"direct");
+    assert_eq!(auth("p").no_proxy(["*"]).send().unwrap().body, b"direct");
+    assert_eq!(origin.accept_count.load(Ordering::SeqCst), 1);
+    assert_eq!(auth("p").send().unwrap().body, b"Basic dTpw");
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn http_proxy_close_disables_reuse() {
+    use std::sync::atomic::Ordering;
+    let proxy =
+        TestServer::start_keepalive(|_| SResp::ok("ok").header("Proxy-Connection", "close"));
+    for _ in 0..2 {
+        Request::get("http://origin.invalid/")
+            .unwrap()
+            .proxy(&proxy.url(""))
+            .unwrap()
+            .send()
+            .unwrap();
+    }
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn multiplexed_https_uses_separate_connect_proxies() {
+    use std::sync::atomic::Ordering;
+    let make_proxy = || {
+        TestServer::start(|r| {
+            assert_eq!(r.method, "CONNECT");
+            assert_eq!(r.path, "origin.invalid:443");
+            SResp::status(407)
+        })
+    };
+    let a = make_proxy();
+    let b = make_proxy();
+    let via = |p: &TestServer| {
+        Request::get("https://origin.invalid/")
+            .unwrap()
+            .proxy(&p.url(""))
+            .unwrap()
+    };
+    let results = rsurl::send_multiplexed(vec![via(&a), via(&b)]);
+    for result in results {
+        assert!(result.unwrap_err().to_string().contains("407"));
+    }
+    assert_eq!(a.accept_count.load(Ordering::SeqCst), 1);
+    assert_eq!(b.accept_count.load(Ordering::SeqCst), 1);
+}
+
 /// `--noproxy` matches the target host → connection goes direct.
 /// We assert this by pointing `proxy()` at a *closed* port and verifying
 /// the request still succeeds: only a direct connection to the real

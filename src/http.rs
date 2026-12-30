@@ -2463,6 +2463,9 @@ fn core_tls_handshake(
     trace: &mut dyn Write,
 ) -> Result<crate::pool::CoreTlsEngine> {
     use crate::proto::tls::TlsEngine;
+    if let Some(proxy) = active_proxy(req) {
+        connect_tunnel(&mut *tcp, &req.url, proxy, trace)?;
+    }
     let mut opts = tls_opts_from(req, &[])?;
     let pins = opts.pinned_spki_sha256.clone();
     let mut engine = crate::tls::build_client_engine(&req.url.host, &mut opts)?;
@@ -2628,16 +2631,13 @@ fn send_plain(req: Request, trace: &mut dyn Write) -> Result<Response> {
 /// decoding, so only the wire read/write loop differs.
 ///
 /// This is the live `http://` path as of cutover P3 ([`send_plain`] routes here).
-/// On a direct connection a warm socket is checked out of the sans-IO core pool
+/// A matching warm socket is checked out of the sans-IO core pool
 /// ([`crate::pool::core_plain`]) and reused; a pooled socket that the peer has
 /// since dropped retries once on a fresh dial. After a reusable response the
 /// socket is parked again.
 fn send_plain_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response> {
-    // Pooling is only safe on direct connections (see `send_plain`): a proxied
-    // socket multiplexes origins via absolute-form lines and mixes badly with
-    // per-origin `Proxy-Authorization:`.
-    let direct = h1_pool_eligible(req);
-    if direct {
+    let may_pool = h1_pool_eligible(req);
+    if may_pool {
         if let Some(stream) = core_pool_checkout_plain(req) {
             let _ = writeln!(trace, "* Reusing existing connection from pool");
             let mut started = false;
@@ -2666,15 +2666,14 @@ fn send_plain_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response>
     run_plain_core(
         stream,
         req,
-        direct,
+        may_pool,
         Some((start, namelookup, connect)),
         &mut false,
         trace,
     )
 }
 
-/// Timing markers captured while driving a streaming exchange, for parity with
-/// the legacy [`read_response_timed`]/[`send_https_fresh`] timing.
+/// Timing markers captured while driving a streaming exchange.
 #[derive(Default)]
 struct CoreTiming {
     /// Time to the first response byte / head (`starttransfer`).
@@ -2814,7 +2813,7 @@ fn run_plain_core(
 /// again.
 #[cfg(feature = "purecrypto-tls")]
 fn send_https_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response> {
-    // Direct, pool-eligible requests may reuse a warm TLS session.
+    // An existing TLS session already has its CONNECT tunnel, if required.
     let may_pool = h1_pool_eligible(req);
     if may_pool {
         if let Some((tcp, engine)) = core_pool_checkout_tls(req) {
@@ -3065,8 +3064,7 @@ fn stale_or_hard(e: Error) -> PooledError {
 /// `--connect-to` and `--resolve` overrides that would steer this request's
 /// physical dial. Returns `None` when neither override touches the URL's
 /// (host,port) — the common case — so default requests pool together exactly
-/// as before. Mirrors the dial logic in [`tcp_connect`] on the direct
-/// (non-proxy) path, which is the only path that pools:
+/// as before. Mirrors the dial logic in [`tcp_connect_inner`]:
 ///
 /// * `--connect-to` remaps host:port — fold the remapped endpoint in.
 /// * `--resolve` pins an IP for the (post-connect-to) host:port — fold the IP
@@ -3099,11 +3097,19 @@ fn effective_dial_target(
 
 pub(crate) fn pool_key_for(req: &Request) -> crate::pool::Key {
     let u = &req.url;
+    let proxy = active_proxy(req);
+    // Match tcp_connect_inner: --connect-to only remaps a direct dial,
+    // while --resolve pins the actual next hop in either case.
+    let effective_target = match proxy {
+        Some(p) => effective_dial_target(&[], &req.resolve, &p.host, p.port),
+        None => effective_dial_target(&req.connect_to, &req.resolve, &u.host, u.port),
+    };
     crate::pool::Key {
         scheme: u.scheme.clone(),
         host: u.host.clone(),
         port: u.port,
-        effective_target: effective_dial_target(&req.connect_to, &req.resolve, &u.host, u.port),
+        effective_target,
+        proxy: proxy.map(Into::into),
         partition: req.partition_key.clone(),
     }
 }
@@ -3125,14 +3131,16 @@ fn adopt_pooled_socket(req: &Request, tcp: &TcpStream) -> bool {
         && tcp.set_write_timeout(req.read_timeout).is_ok()
 }
 
-/// The single request-side gate of the HTTP/1.1 connection pool, shared by the
-/// buffered ([`send_plain_via_core`]/[`send_https_via_core`]) and the streamed
-/// ([`open_h1_stream`]) paths: a direct connection — a proxied socket carries
-/// several origins and mixes badly with per-origin `Proxy-Authorization` — and,
-/// for `https://`, the default TLS posture ([`tls_pool_eligible`]).
+/// Only the built-in TCP path pools. An explicit Proxy-Authorization header
+/// could name an identity other than the one in the proxy configuration.
 fn h1_pool_eligible(req: &Request) -> bool {
-    let direct = req.connector.is_direct() && (req.proxy.is_none() || proxy_bypassed(req));
-    direct && (req.url.scheme != "https" || tls_pool_eligible(req))
+    req.connector.is_direct()
+        && !connection_close(&req.headers)
+        && !req
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
+        && (req.url.scheme != "https" || tls_pool_eligible(req))
 }
 
 /// Check out a warm TLS session (socket + engine) for the sans-IO core path.
@@ -3162,8 +3170,8 @@ fn core_pool_checkout_tls(req: &Request) -> Option<crate::pool::CoreTlsConn> {
 /// (`--tlsv1.x`/`--tls-max`) constrain the negotiated protocol — neither
 /// holds for a session made under different settings, and a reused session
 /// skips the post-handshake checks entirely, so both disqualify pooling too.
-/// Only a direct connection pools: a proxied tunnel reaches the origin through
-/// a different path than a direct dial with the same pool key.
+/// HTTP proxy tunnels have their own pool keys. Custom connectors cannot
+/// share the built-in TCP pool.
 ///
 /// This is the single TLS-posture gate for every pool (HTTP/1.1 here and the
 /// HTTP/2 connection pool); pair it with [`pool_key_for`], which separates
@@ -3181,8 +3189,15 @@ pub(crate) fn tls_pool_eligible(req: &Request) -> bool {
         && req.tls_verify_callback.is_none()
         && req.tls_min.is_none()
         && req.tls_max.is_none()
-        && (req.proxy.is_none() || proxy_bypassed(req))
         && req.connector.is_direct()
+}
+
+fn connection_close(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        (k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("proxy-connection"))
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+    })
 }
 
 /// Server-side keep-alive eligibility. Caller must also have read the body
@@ -3213,12 +3228,7 @@ fn head_is_reusable(
     if (100..200).contains(&status) {
         return false;
     }
-    let conn_close = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("connection")
-            && v.split(',')
-                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
-    });
-    if conn_close {
+    if connection_close(headers) {
         return false;
     }
     let has_framing = headers.iter().any(|(k, v)| {
@@ -3242,13 +3252,20 @@ fn head_is_reusable(
     }
 }
 
+/// The HTTP proxy actually used on this hop, after the bypass decision.
+pub(crate) fn active_proxy(req: &Request) -> Option<&ProxyConfig> {
+    req.proxy
+        .as_ref()
+        .filter(|_| req.connector.is_direct() && !proxy_bypassed(req))
+}
+
 /// True iff this request is going to a plain-`http://` target via a proxy
 /// and is NOT in the no-proxy bypass set. Such requests must use the
 /// absolute-form request line per RFC 9112 §3.2.2 and carry an optional
 /// `Proxy-Authorization:` header. HTTPS-via-proxy doesn't qualify because
 /// the proxy only sees a `CONNECT` tunnel; the request inside is normal.
 pub(crate) fn via_plain_http_proxy(req: &Request) -> bool {
-    req.url.scheme == "http" && req.proxy.is_some() && !proxy_bypassed(req)
+    req.url.scheme == "http" && active_proxy(req).is_some()
 }
 
 /// True iff `req.url.host` matches any entry of `req.no_proxy`, with curl's
@@ -3516,6 +3533,7 @@ fn send_https(req: Request, trace: &mut dyn Write) -> Result<Response> {
             let _ = writeln!(trace, "* HTTP/2 required (--http2)");
             return crate::http2::send(req, trace);
         }
+        HttpVersionPref::Auto | HttpVersionPref::Http3 if crate::http2::prefers_h1(&req) => {}
         HttpVersionPref::Auto | HttpVersionPref::Http3 => {
             let _ = writeln!(trace, "* Trying HTTP/2 via ALPN (h2)");
             match crate::http2::send(req.clone(), trace) {
@@ -3540,17 +3558,7 @@ fn send_https(req: Request, trace: &mut dyn Write) -> Result<Response> {
     // HTTP/1.1 path (Auto fallback, Http3 fallback, or Http11Only). ALPN is not offered so
     // the cert-only handshake doesn't change behaviour for h2-only servers
     // (those would have been satisfied by the h2 attempt above).
-    let direct = req.proxy.is_none() || proxy_bypassed(&req);
-    // Cutover P3 (HTTPS): a direct HTTPS HTTP/1.1 transfer runs on the sans-IO
-    // core ([`send_https_via_core`]) — the same TLS stack as the async `aio`
-    // frontend — with the legacy post-handshake trust policy (pinning + verify
-    // callback + SAN check) replicated by `verify_core_peer_certificates`. A
-    // proxied `CONNECT` tunnel still uses the legacy `send_https_fresh`, which
-    // splices through the proxy before the handshake.
-    if direct {
-        return send_https_via_core(&req, trace);
-    }
-    send_https_fresh(req, trace)
+    send_https_via_core(&req, trace)
 }
 
 /// Why HTTP/3 can't carry `req` as configured, or `None` when it can. The QUIC
@@ -3560,50 +3568,10 @@ fn send_https(req: Request, trace: &mut dyn Write) -> Result<Response> {
 /// applies them, see `http3::dial_addr`. A custom/SOCKS connector never gets
 /// here — [`send_https`] routes it to the connector path first.)
 fn h3_route_blocker(req: &Request) -> Option<&'static str> {
-    if req.proxy.is_some() && !proxy_bypassed(req) {
+    if active_proxy(req).is_some() {
         return Some("through an HTTP proxy");
     }
     None
-}
-
-fn send_https_fresh(req: Request, trace: &mut dyn Write) -> Result<Response> {
-    let start = std::time::Instant::now();
-    let (tcp, _cancel_guard, namelookup) = tcp_connect_cancellable(&req, trace)?;
-    let connect = start.elapsed();
-    // HTTPS via proxy means we have to ask the proxy to splice us through
-    // to the origin before the TLS handshake — the proxy can't see the
-    // encrypted bytes, so a CONNECT tunnel is the only way.
-    if let Some(p) = req
-        .proxy
-        .as_ref()
-        .filter(|_| !proxy_bypassed(&req) && req.url.scheme == "https")
-    {
-        connect_tunnel(&tcp, &req.url, p, trace)?;
-    }
-    let opts = tls_opts_from(&req, &[])?;
-    let tls = crate::tls::connect_over_tls(tcp, &req.url.host, opts)?;
-    let appconnect = start.elapsed();
-    write_tls_info(&tls, trace);
-    let tls_info = tls_info_from(&tls);
-    let mut bufrd = BufReader::new(tls);
-    // Always origin-form here: even with a proxy in play we've already
-    // tunnelled past it via CONNECT, so the request the origin sees is
-    // the normal direct one.
-    write_request(bufrd.get_mut(), &req, false, trace)?;
-    let mut resp =
-        read_response_timed(&mut bufrd, &req.method, req.decompress, Some(start), trace)?;
-    resp.timing.namelookup = namelookup;
-    resp.timing.connect = Some(connect);
-    resp.timing.appconnect = Some(appconnect);
-    resp.timing.pretransfer = Some(appconnect); // request goes out right after TLS
-    resp.tls = Some(tls_info);
-    // This path serves only proxied `CONNECT` HTTPS, which is not pooled (a
-    // tunnelled socket is bound to one origin and mixes badly with per-origin
-    // Proxy-Authorization), so the connection closes after one exchange. Direct
-    // HTTPS pools via the sans-IO core (`send_https_via_core`).
-    drop(bufrd);
-    let _ = writeln!(trace, "* Connection closed");
-    Ok(resp)
 }
 
 /// Apply `--connect-to` remapping to a dial target. An empty from-host or a
@@ -3707,7 +3675,7 @@ fn tcp_connect_inner(
     req: &Request,
     trace: &mut dyn Write,
 ) -> Result<(TcpStream, Option<Duration>)> {
-    let proxy = req.proxy.as_ref().filter(|_| !proxy_bypassed(req));
+    let proxy = active_proxy(req);
     let (target_host, target_port, via_proxy_label) = match proxy {
         Some(p) => (p.host.as_str(), p.port, true),
         None => (req.url.host.as_str(), req.url.port, false),
@@ -4059,6 +4027,11 @@ fn write_request<W: Write>(
     let mut have_auth = false;
     let mut have_te = false;
     for (k, v) in &req.headers {
+        // A bypassed proxy or an established CONNECT tunnel must not send
+        // proxy credentials on the request to the origin.
+        if !absolute_form && req.proxy.is_some() && k.eq_ignore_ascii_case("proxy-authorization") {
+            continue;
+        }
         if k.eq_ignore_ascii_case("transfer-encoding") {
             have_te = true;
         }
@@ -7152,9 +7125,13 @@ mod tests {
             &base().tls_max_version(crate::tls::ProtocolVersion::TLSv1_2)
         ));
         assert!(!tls_pool_eligible(&base().client_key("/tmp/k.pem")));
-        assert!(!tls_pool_eligible(
-            &base().proxy("http://127.0.0.1:3128").unwrap()
-        ));
+        let proxied = base().proxy("http://127.0.0.1:3128").unwrap();
+        assert!(tls_pool_eligible(&proxied));
+        assert_ne!(pool_key_for(&base()), pool_key_for(&proxied));
+        assert_eq!(
+            pool_key_for(&base()),
+            pool_key_for(&proxied.no_proxy(["example.com"]))
+        );
         // A proxy the host bypasses is effectively direct.
         assert!(tls_pool_eligible(
             &base()

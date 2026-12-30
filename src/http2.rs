@@ -22,11 +22,9 @@
 //!   connection from one thread, opening up to
 //!   `SETTINGS_MAX_CONCURRENT_STREAMS` streams at once and sending their
 //!   bodies non-blockingly (no head-of-line stall across streams). A request
-//!   that may not share a connection (non-default TLS posture, proxy, dial
+//!   that may not share a connection (non-default TLS posture, custom dial
 //!   override) gets one of its own, driven by the calling thread.
-//! - ALPN is offered as `h2`. If the server does not select it, we still
-//!   attempt the HTTP/2 preface (a server that didn't agree will close us
-//!   or respond with a GOAWAY, which we surface as `BadResponse`).
+//! - If ALPN does not select `h2`, automatic negotiation falls back to HTTP/1.1.
 //! - HPACK encoder uses indexed references against the static AND dynamic
 //!   tables, literal-with-incremental-indexing for new headers (so repeats
 //!   collapse to one byte on subsequent requests), Huffman literal strings
@@ -3318,28 +3316,10 @@ fn next_data_chunk_size(max_frame_size: usize, available: i64, remaining: usize)
 // opts into the key, or (b) maintain separate pools per opts profile. See
 // `pool_eligible`.
 
-/// Map key for a pooled HTTP/2 connection. URL userinfo, path, and query
-/// are intentionally absent — they don't affect TLS reuse.
-#[derive(Hash, Eq, PartialEq, Clone, Debug)]
-pub(crate) struct PoolKey {
-    scheme: String,
-    host: String,
-    port: u16,
-    /// Caller-supplied partition key (e.g. top-level site); isolates pooled h2
-    /// connections per partition. `None` for unpartitioned requests.
-    partition: Option<String>,
-}
-
-impl PoolKey {
-    fn from_request(req: &Request) -> Self {
-        PoolKey {
-            scheme: req.url.scheme.clone(),
-            host: req.url.host.clone(),
-            port: req.url.port,
-            partition: req.partition_key.clone(),
-        }
-    }
-}
+// The same route identity governs h1 reuse, h2 reuse, coalescing dials,
+// ALPN decisions and whether a batch can share one connection.
+use crate::http::pool_key_for;
+use crate::pool::Key as PoolKey;
 
 // The HTTP/2 pool shares the runtime-tunable size limits with the HTTP/1.1
 // pool; see [`crate::pool::configure`] and `crate::pool::{per_key_cap,
@@ -3701,11 +3681,7 @@ fn dial_h2_tls(req: &Request, trace: &mut dyn Write) -> Result<DialedTls> {
     // HTTPS-over-proxy: CONNECT to establish a transparent tunnel before
     // the TLS handshake. h2c (cleartext HTTP/2) over a proxy is rejected
     // higher up in `send()`, so by here we know scheme == "https".
-    if let Some(p) = req
-        .proxy
-        .as_ref()
-        .filter(|_| !crate::http::proxy_bypassed(req))
-    {
+    if let Some(p) = crate::http::active_proxy(req) {
         crate::http::connect_tunnel(&tcp, &req.url, p, trace)?;
     }
     let spare = tcp.try_clone().ok();
@@ -3716,7 +3692,11 @@ fn dial_h2_tls(req: &Request, trace: &mut dyn Write) -> Result<DialedTls> {
     crate::http::write_tls_info(&tls, trace);
     if tls.alpn_selected().is_none_or(|p| p != b"h2") {
         // Bail before emitting any request `>` lines — the caller (Auto mode)
-        // will fall back to HTTP/1.1 on a fresh connection.
+        // will fall back to HTTP/1.1 on a fresh connection. Remember this
+        // route so reusing a warm h1 tunnel doesn't require a new CONNECT.
+        if pool_eligible(req) {
+            no_h2::remember(pool_key_for(req));
+        }
         return Err(Error::H2NotNegotiated);
     }
     let _ = writeln!(trace, "* using HTTP/2");
@@ -3754,27 +3734,21 @@ fn dial_h2(req: &Request, trace: &mut dyn Write) -> Result<DialedH2> {
     Ok((conn, d.cancel_guard))
 }
 
-/// True if a pooled connection may be shared with `req`. The [`PoolKey`] only
-/// names the origin (+ partition), so any request whose TLS posture or dial
-/// route differs from the default must neither park its connection in the
-/// pool nor pick one up — otherwise a later request would silently inherit
-/// (or skip) someone else's trust decision: `-k`, a custom CA (`--cacert` /
-/// `--capath`) or CRL, `--pinnedpubkey`, a client identity (`-E`/`--key`),
-/// cipher / TLS-version restrictions, or a verify callback (whose engine
-/// skips built-in verification). Likewise a connection dialed through a proxy
-/// or a `--connect-to` / `--resolve` override reaches a different endpoint
-/// than a plain dial to the same origin. We refuse pooling for all of these
-/// rather than key on them (mirrors `http::tls_pool_eligible`, plus the
-/// routing inputs the h1 pool keys on).
+/// HTTP proxy tunnels are scoped by `pool_key_for`. Keep the existing
+/// exclusion for custom dial overrides and never share an unresolved route.
 fn pool_eligible(req: &Request) -> bool {
-    // The shared TLS-posture + direct-connection gate (one definition for the
-    // h1 and h2 pools, so a new TLS knob can't be forgotten in one of them) ...
     crate::http::tls_pool_eligible(req)
-        // ... plus the routing inputs `PoolKey` doesn't carry: a per-request
-        // proxy resolver and `--connect-to`/`--resolve` dial overrides.
         && req.proxy_resolver.is_none()
         && req.connect_to.is_empty()
         && req.resolve.is_empty()
+}
+
+/// Automatic negotiation can skip the ALPN probe on a known h1 route.
+/// A caller explicitly requiring HTTP/2 always gets another attempt.
+pub(crate) fn prefers_h1(req: &Request) -> bool {
+    req.http_version_pref != crate::HttpVersionPref::Http2Only
+        && pool_eligible(req)
+        && no_h2::is_known(&pool_key_for(req))
 }
 
 /// The public HTTP/2 entry points can also be called without going through
@@ -4069,7 +4043,10 @@ fn request_header_fields(req: &Request) -> (RequestPseudo, Vec<(String, String)>
     let mut have_accept_enc = false;
     let mut have_auth = false;
     for (k, v) in &req.headers {
-        if is_connection_specific_header(k) || k.eq_ignore_ascii_case("host") {
+        if is_connection_specific_header(k)
+            || k.eq_ignore_ascii_case("host")
+            || (req.proxy.is_some() && k.eq_ignore_ascii_case("proxy-authorization"))
+        {
             continue;
         }
         let lk = k.to_ascii_lowercase();
@@ -4355,8 +4332,9 @@ pub fn send_multiplexed(reqs: Vec<Request>, trace: &mut dyn Write) -> Vec<Result
         })
         .collect();
     let can_share = prepared[0].as_ref().is_ok_and(|first| {
-        let key = PoolKey::from_request(first);
+        let key = pool_key_for(first);
         key.scheme == "https"
+            && !no_h2::is_known(&key)
             && prepared.iter().all(|entry| {
                 entry.as_ref().is_ok_and(|r| {
                     pool_eligible(r)
@@ -4364,7 +4342,7 @@ pub fn send_multiplexed(reqs: Vec<Request>, trace: &mut dyn Write) -> Vec<Result
                             r.http_version_pref,
                             crate::HttpVersionPref::Auto | crate::HttpVersionPref::Http2Only
                         )
-                        && PoolKey::from_request(r) == key
+                        && pool_key_for(r) == key
                 })
             })
     });
@@ -5422,7 +5400,7 @@ fn acquire_stream(
     trace: &mut dyn Write,
 ) -> Result<Acquired> {
     let Via { pool, dial } = via;
-    let key = &PoolKey::from_request(req);
+    let key = &pool_key_for(req);
     let limits = Limits::of(req);
     let give_up = match (limits.idle.map(|d| Instant::now() + d), limits.deadline) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -5663,13 +5641,11 @@ pub(crate) fn open_reader(
     if req.url.scheme != "https" || !wanted || !shared_available() {
         return Ok(None);
     }
-    let key = PoolKey::from_request(req);
-    if !required && no_h2::is_known(&key) {
+    if prefers_h1(req) {
         return Ok(None);
     }
     match shared_open_reader(global_via(), req, pool_eligible(req), trace) {
         Err(Error::H2NotNegotiated) if !required => {
-            no_h2::remember(key);
             let _ = writeln!(
                 trace,
                 "* ALPN: server did not select h2, falling back to HTTP/1.1"
@@ -5779,7 +5755,7 @@ fn shared_send_multiplexed(
 ) -> Vec<Result<Response>> {
     let Via { pool, dial } = via;
     let first = &reqs[0];
-    let key = PoolKey::from_request(first);
+    let key = pool_key_for(first);
     let limits = Limits::of(first);
     let dial_wait_until = [
         first.connect_timeout.map(|d| Instant::now() + d),
@@ -6044,10 +6020,11 @@ mod test_h2c {
     /// `Some` if `req` targets a registered port: the dialed connection.
     pub(super) fn dial(req: &Request) -> Option<Result<Arc<ConnHandle>>> {
         let port = req.url.port;
-        if !PORTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&port)
+        if crate::http::active_proxy(req).is_some()
+            || !PORTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&port)
         {
             return None;
         }
@@ -7941,7 +7918,7 @@ mod tests {
 
     fn url_key(url: &str) -> PoolKey {
         let req = Request::new("GET", url).unwrap();
-        PoolKey::from_request(&req)
+        pool_key_for(&req)
     }
 
     #[test]
@@ -8517,6 +8494,33 @@ mod tests {
     }
 
     #[test]
+    fn proxy_tunnel_key_covers_credentials_and_dial_target() {
+        let direct = Request::get("https://origin.invalid/").unwrap();
+        let via = direct
+            .clone()
+            .proxy("http://u:p@proxy.invalid:3128")
+            .unwrap();
+        assert!(pool_eligible(&via));
+        let key = pool_key_for(&via);
+        assert_ne!(key, pool_key_for(&direct));
+        assert_ne!(
+            key,
+            pool_key_for(&via.clone().proxy_user("u", "other").unwrap())
+        );
+        assert_eq!(
+            key,
+            pool_key_for(
+                &via.clone()
+                    .resolve_addr("origin.invalid", 443, [127, 0, 0, 1].into())
+            )
+        );
+        assert_ne!(
+            key,
+            pool_key_for(&via.resolve_addr("proxy.invalid", 3128, [127, 0, 0, 1].into()))
+        );
+    }
+
+    #[test]
     fn pool_eligible_refuses_non_default_tls_and_routing() {
         let base = || Request::get("https://example.com/").unwrap();
         assert!(pool_eligible(&base()));
@@ -8568,7 +8572,6 @@ mod tests {
                     .push(("example.com".into(), 443, "127.0.0.1".parse().unwrap()));
                 r
             }),
-            ("-x", base().proxy("http://proxy.example:3128").unwrap()),
         ];
         for (what, req) in cases {
             assert!(!pool_eligible(&req), "{what} must bypass the h2 pool");
@@ -10136,7 +10139,7 @@ mod tests {
             let srv = serve(&[], standard);
             assert_eq!(srv.get("/body/1/5").send().unwrap().body, pattern(1, 5));
             srv.conn(0).close();
-            let key = PoolKey::from_request(&srv.get("/"));
+            let key = pool_key_for(&srv.get("/"));
             eventually("the dead connection to leave the pool", || {
                 global_pool().len(&key) == 0
             });
@@ -10406,7 +10409,7 @@ mod tests {
             };
             // Nothing listens here; the dialer never connects anyway.
             let origin = Origin { port: 1 };
-            let key = PoolKey::from_request(&origin.get("/"));
+            let key = pool_key_for(&origin.get("/"));
             let errors = std::thread::scope(|scope| {
                 let threads: Vec<_> = (0..8)
                     .map(|_| {
@@ -10509,7 +10512,7 @@ mod tests {
                     }
                 }
             };
-            let key = PoolKey::from_request(&origin.get("/"));
+            let key = pool_key_for(&origin.get("/"));
             let results = std::thread::scope(|scope| {
                 let threads: Vec<_> = (0..8u8)
                     .map(|t| {
@@ -10575,7 +10578,7 @@ mod tests {
                 gate.pass();
                 test_h2c::dial_plain(origin.port, req.h2_recv_window)
             };
-            let key = PoolKey::from_request(&origin.get("/"));
+            let key = pool_key_for(&origin.get("/"));
             let short = Duration::from_millis(60);
             std::thread::scope(|scope| {
                 let via = Via {

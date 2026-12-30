@@ -1,10 +1,7 @@
 //! Process-wide idle-connection pool for the sans-IO HTTP/1.1 core path.
 //!
-//! HTTP/2 has its own pool (see `src/http2.rs`) keyed on (scheme, host, port)
-//! and storing `Arc<Mutex<Connection<TlsStream<TcpStream>>>>`. HTTP/2 needs
-//! shared connections because it multiplexes requests on a single stream-id
-//! space; the value is an `Arc<Mutex<…>>` and many callers can hold one. It only
-//! shares this module's runtime caps ([`configure`]/`per_key_cap`/`global_cap`).
+//! HTTP/2 shares the route key and runtime caps but has its own pool of
+//! shared, multiplexed connections (see `src/http2.rs`).
 //!
 //! HTTP/1.1 doesn't need sharing: a connection carries one request at a time.
 //! What it *does* need is parking — after a response is fully read, the warm
@@ -104,11 +101,45 @@ pub(crate) struct Key {
     /// Effective dial target after `--connect-to`/`--resolve`. `None` when no
     /// override applies to this (host,port).
     pub effective_target: Option<(String, u16)>,
+    /// A forward proxy or CONNECT tunnel is specific to both the origin
+    /// above and this proxy endpoint and identity. Bypasses use None.
+    pub proxy: Option<ProxyKey>,
     /// Caller-supplied connection-pool partition key (e.g. the top-level site),
     /// from [`crate::Request::partition`]. `None` for unpartitioned requests, so
     /// default pooling is unchanged. Two requests with different partition keys
     /// never share a pooled socket or TLS session.
     pub partition: Option<String>,
+}
+
+/// Avoid retaining plaintext proxy credentials in either global pool.
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) struct ProxyKey {
+    host: String,
+    port: u16,
+    auth: Option<[u8; 32]>,
+}
+
+impl From<&crate::ProxyConfig> for ProxyKey {
+    fn from(proxy: &crate::ProxyConfig) -> Self {
+        Self {
+            host: proxy.host.clone(),
+            port: proxy.port,
+            auth: proxy
+                .auth
+                .as_ref()
+                .map(|(user, pass)| purecrypto::hash::sha256(format!("{user}:{pass}").as_bytes())),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProxyKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyKey")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("authenticated", &self.auth.is_some())
+            .finish()
+    }
 }
 
 /// Idle-connection pool for the **sans-IO core** request path
@@ -254,6 +285,7 @@ mod tests {
             host: host.into(),
             port,
             effective_target: None,
+            proxy: None,
             partition: None,
         }
     }
