@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.25](https://github.com/KarpelesLab/rsurl/compare/v0.1.24...v0.1.25) - 2026-12-30
+
+### Added
+
+- identify timeouts and enforce HTTP deadlines across pooled and streamed requests
+- *(http)* stream response bodies through proxies and custom connectors
+- *(pool)* reuse HTTP proxy connections and CONNECT tunnels by route and identity
+
+### Fixed
+
+- *(http2)* enforce transfer deadlines during CONNECT and TLS setup
+- *(ffi)* expose timeout details without changing existing status codes
+- *(http2)* resolve proxy routes once and respect them in multiplexed batches
+
 ## [0.1.24](https://github.com/KarpelesLab/rsurl/compare/v0.1.23...v0.1.24) - 2026-12-27
 
 ### Added
