@@ -49,6 +49,7 @@ pub struct Request {
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
     pub(crate) source: Option<crate::upload::Source>,
+    pub(crate) upload_progress: Option<crate::upload::Progress>,
     /// AWS SigV4 signing parameters ([`Request::aws_sigv4`]), applied per hop
     /// at send time by [`Request::apply_aws_sigv4`].
     pub(crate) aws_sigv4: Option<crate::sigv4::SigV4Spec>,
@@ -341,6 +342,7 @@ impl Request {
             headers: Vec::new(),
             body: Vec::new(),
             source: None,
+            upload_progress: None,
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: Some(Duration::from_secs(60)),
             http_version_pref: HttpVersionPref::Auto,
@@ -6412,6 +6414,37 @@ mod tests {
         // Overflowing hex sizes are rejected, not wrapped.
         let mut r = io::Cursor::new(b"1FFFFFFFFFFFFFFFF\r\n".to_vec());
         assert!(matches!(read_chunked(&mut r), Err(Error::BadResponse(_))));
+    }
+
+    #[test]
+    fn upload_progress_excludes_failed_writes_and_uses_u64_totals() {
+        struct FailAfterFirstChunk(usize);
+        impl Write for FailAfterFirstChunk {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                // First the head, then a successfully written body chunk.
+                if self.0 <= 2 {
+                    Ok(data.len())
+                } else {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req = Request::new("PUT", "http://example.com/")
+            .unwrap()
+            .body_reader(io::repeat(0), 1u64 << 33)
+            .on_upload_progress(move |sent, total| tx.send((sent, total)).unwrap());
+        let err = write_request(FailAfterFirstChunk(0), &req, false, &mut io::sink()).unwrap_err();
+        assert!(matches!(err, Error::Io(e) if e.kind() == io::ErrorKind::BrokenPipe));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [(16_384, Some(1u64 << 33))]
+        );
     }
 
     #[test]

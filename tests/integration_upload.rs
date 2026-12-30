@@ -202,3 +202,76 @@ fn rejects_conflicting_upload_framing_before_dialing() {
     }
     assert_eq!(server.accept_count.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn upload_progress_counts_body_bytes_per_attempt() {
+    let server = TestServer::start_keepalive(|req| {
+        if req.path == "/start" {
+            Response::status(308).header("Location", "/last")
+        } else {
+            Response::ok("done")
+        }
+    });
+    const LEN: u64 = 170_005;
+    let mut blob = TempBlob::with_threshold(0);
+    blob.write_all(&vec![3; LEN as usize]).unwrap();
+    for req in [
+        Request::new("PUT", &server.url("/start"))
+            .unwrap()
+            .body(vec![3; LEN as usize]),
+        Request::new("PUT", &server.url("/start"))
+            .unwrap()
+            .body_blob(blob),
+    ] {
+        let (tx, rx) = mpsc::channel();
+        req.follow_redirects(true)
+            .on_upload_progress(move |sent, total| tx.send((sent, total)).unwrap())
+            .send()
+            .unwrap();
+        let mut attempts = 0;
+        let mut previous = 0;
+        for (sent, total) in rx {
+            assert_eq!(total, Some(LEN));
+            assert!(sent > previous && sent <= LEN);
+            assert!(sent - previous <= 16 * 1024);
+            previous = sent;
+            if sent == LEN {
+                attempts += 1;
+                previous = 0;
+            }
+        }
+        assert_eq!(attempts, 2);
+        assert_eq!(previous, 0);
+    }
+}
+
+#[test]
+fn upload_progress_stops_at_short_read_or_cancellation() {
+    let server = TestServer::start(|_| Response::ok("unexpected"));
+    let req = || Request::new("PUT", &server.url("/")).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let err = req()
+        .body_reader(Cursor::new(b"short"), 99)
+        .on_upload_progress(move |sent, total| tx.send((sent, total)).unwrap())
+        .send()
+        .unwrap_err();
+    assert!(matches!(err, Error::UnexpectedEof));
+    assert_eq!(rx.into_iter().collect::<Vec<_>>(), [(5, Some(99))]);
+
+    let (tx, rx) = mpsc::channel();
+    let token = rsurl::CancelToken::new();
+    let err = req()
+        .body_reader(io::repeat(0), 1_000_000)
+        .cancel_token(token.clone())
+        .on_upload_progress(move |sent, total| {
+            tx.send((sent, total)).unwrap();
+            token.cancel();
+        })
+        .send()
+        .unwrap_err();
+    assert!(matches!(err, Error::Cancelled));
+    let counts: Vec<_> = rx.into_iter().collect();
+    assert_eq!(counts.len(), 1);
+    assert_eq!(counts[0].1, Some(1_000_000));
+    assert!(counts[0].0 <= 16 * 1024);
+}

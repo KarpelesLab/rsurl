@@ -2219,7 +2219,7 @@ impl<S: Read + Write> Connection<S> {
                 upload.fill()?;
                 let n = self.write_upload_frame(stream_id, &upload)?;
                 self.tls.flush()?;
-                upload.advance(n);
+                upload.advance(n)?;
             }
         }
         self.tls.flush()?;
@@ -4627,16 +4627,21 @@ impl SharedConn {
     /// only stops after finding the buffer empty *under the lock*, so nothing
     /// queued can be left behind. Callers must re-check whatever they are
     /// waiting for after calling this, since the lock was released.
-    fn flush<'a>(&'a self, mut st: StateGuard<'a>) {
+    ///
+    /// Returns true if this caller wrote the bytes queued on entry. Uploads
+    /// only queue DATA when no other flush is in progress, so they can report
+    /// progress after the write succeeds, with the connection lock released.
+    fn flush<'a>(&'a self, mut st: StateGuard<'a>) -> bool {
         if st.flushing {
-            return;
+            return false;
         }
+        let mut wrote = false;
         st.flushing = true;
         loop {
             let bytes = std::mem::take(&mut st.conn.tls.0);
             if bytes.is_empty() || st.dead.is_some() {
                 st.flushing = false;
-                return;
+                return wrote;
             }
             drop(st);
             let res = self.io.write_all(&bytes).and_then(|()| self.io.flush());
@@ -4651,11 +4656,28 @@ impl SharedConn {
                 // the pool on its way out.
                 self.io.shutdown();
                 self.cv.notify_all();
-                return;
+                return wrote;
             }
+            wrote = true;
             // Request bodies wait for the buffer to drain.
             self.cv.notify_all();
         }
+    }
+
+    /// Read and write at most one DATA frame, outside the lock for caller
+    /// code. Other streams can consume credit during the read, so check again
+    /// before queueing the frame. A failed flush sets `dead` for the driver.
+    fn send_upload_frame(&self, id: u32, upload: &mut Upload<'_>, w: &mut Waiter) -> Result<()> {
+        upload.fill()?;
+        let mut st = self.lock();
+        if st.upload_ready(id) {
+            let n = st.conn.write_upload_frame(id, upload)?;
+            if self.flush(st) {
+                upload.advance(n)?;
+                w.touch();
+            }
+        }
+        Ok(())
     }
 
     /// The connection is finished: fail every waiter with `err` (unless an
@@ -5011,21 +5033,9 @@ impl StreamHandle {
                 st = w.wait(c, st, id)?;
                 continue;
             }
-            // Never run caller I/O under the shared lock. Window credit,
-            // response state and connection health can change while reading.
             drop(st);
-            upload.fill().map_err(StreamFail::local)?;
-            st = c.lock();
-            if !st.upload_ready(id) {
-                continue;
-            }
-            let n = st
-                .conn
-                .write_upload_frame(id, &upload)
+            c.send_upload_frame(id, &mut upload, w)
                 .map_err(StreamFail::local)?;
-            c.flush(st);
-            upload.advance(n);
-            w.touch();
             st = c.lock();
         }
         c.flush(st);
@@ -5873,18 +5883,7 @@ fn run_shared_multiplexed(
                 if !c.lock().upload_ready(id) {
                     continue;
                 }
-                let result = upload.fill().and_then(|()| {
-                    let mut guard = c.lock();
-                    if !guard.upload_ready(id) {
-                        return Ok(());
-                    }
-                    let n = guard.conn.write_upload_frame(id, upload)?;
-                    c.flush(guard);
-                    upload.advance(n);
-                    w.touch();
-                    Ok(())
-                });
-                if let Err(e) = result {
+                if let Err(e) = c.send_upload_frame(id, upload, &mut w) {
                     let mut guard = c.lock();
                     guard.reset_stream(id, ERR_CANCEL);
                     guard.failures.remove(&id);
@@ -9709,6 +9708,44 @@ mod tests {
             assert!(matches!(batch.next().unwrap(), Err(Error::UnexpectedEof)));
             assert_eq!(batch.next().unwrap().unwrap().body, want);
             assert_eq!(srv.get("/body/4/4").send().unwrap().body, pattern(4, 4));
+            assert_eq!(srv.accepted(), 1);
+        }
+
+        #[test]
+        fn upload_progress_is_per_stream_and_can_cancel_without_the_connection_lock() {
+            let srv = serve(&[], standard);
+            let (tx, rx) = mpsc::channel();
+            let observe = |idx: usize, req: Request| {
+                let tx = tx.clone();
+                req.on_upload_progress(move |sent, total| tx.send((idx, sent, total)).unwrap())
+            };
+            let reader = || {
+                srv.get("/reader")
+                    .method("PUT")
+                    .body_reader(io::repeat(1), 150_003)
+            };
+            let buffered = || srv.post("/bytes", &pattern(9, 150_003));
+            observe(0, reader()).send().unwrap();
+            let results =
+                crate::send_multiplexed(vec![observe(1, reader()), observe(2, buffered())]);
+            assert!(results.iter().all(Result::is_ok));
+            drop(tx);
+            let mut previous = [0; 3];
+            for (idx, sent, total) in rx {
+                assert_eq!(total, Some(150_003));
+                assert!(sent > previous[idx] && sent - previous[idx] <= 16_384);
+                previous[idx] = sent;
+            }
+            assert_eq!(previous, [150_003; 3]);
+
+            let token = crate::CancelToken::new();
+            let err = reader()
+                .cancel_token(token.clone())
+                .on_upload_progress(move |_, _| token.cancel())
+                .send()
+                .unwrap_err();
+            assert!(matches!(err, Error::Cancelled), "{err:?}");
+            assert_eq!(srv.get("/body/3/8").send().unwrap().body, pattern(3, 8));
             assert_eq!(srv.accepted(), 1);
         }
 

@@ -11,6 +11,15 @@ const CHUNK: usize = 16 * 1024;
 type Reader = Box<dyn Read + Send>;
 
 #[derive(Clone)]
+pub(crate) struct Progress(Arc<dyn Fn(u64, Option<u64>) + Send + Sync>);
+
+impl fmt::Debug for Progress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UploadProgress")
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum Source {
     Once {
         reader: Arc<Mutex<Option<Reader>>>,
@@ -37,6 +46,25 @@ fn consumed() -> Error {
 }
 
 impl Request {
+    /// Report upload progress on the sending thread after each body chunk
+    /// is written to the transport. Counts exclude headers and framing, and
+    /// do not imply that the server has acknowledged the data.
+    ///
+    /// The arguments are the bytes sent so far in this attempt and the total
+    /// length (`Some(len)` for all currently supported sources). Counts restart
+    /// from zero on every retry or redirect that resends the body. Empty bodies
+    /// produce no callbacks. Clones share the callback and count independently.
+    ///
+    /// To stop the transfer, cancel the [`crate::CancelToken`] attached to
+    /// the request from inside the callback.
+    pub fn on_upload_progress(
+        mut self,
+        callback: impl Fn(u64, Option<u64>) + Send + Sync + 'static,
+    ) -> Self {
+        self.upload_progress = Some(Progress(Arc::new(callback)));
+        self
+    }
+
     /// Stream exactly `len` bytes from the reader's current position with a
     /// `Content-Length` header. Premature EOF returns [`Error::UnexpectedEof`].
     /// Bytes beyond `len` are never read.
@@ -216,11 +244,17 @@ impl Upload<'_> {
         }
     }
 
-    pub(crate) fn advance(&mut self, n: usize) {
+    pub(crate) fn advance(&mut self, n: usize) -> Result<()> {
         self.sent += n as u64;
         if self.reader.is_some() {
             self.pos += n;
         }
+        if let Some(progress) = &self.req.upload_progress {
+            (progress.0)(self.sent, Some(self.req.body_len()));
+            self.req.cancel_check()?;
+            crate::net::op_timeout(self.req.deadline, None)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn send_all(mut self, mut send: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
@@ -228,7 +262,7 @@ impl Upload<'_> {
             self.fill()?;
             let bytes = self.chunk();
             send(bytes)?;
-            self.advance(bytes.len());
+            self.advance(bytes.len())?;
         }
         Ok(())
     }

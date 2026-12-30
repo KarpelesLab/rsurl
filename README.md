@@ -142,8 +142,13 @@ let file = std::fs::File::open("archive.tar")?;
 let len = file.metadata()?.len();
 let response = rsurl::Request::new("PUT", "https://example.com/archive")?
     .body_reader(file, len)
+    .on_upload_progress(|sent, total| eprintln!("{sent}/{total:?}"))
     .send()?;
 ```
+
+The optional callback reports body bytes written so far and the total length
+for buffered, reader and blob uploads. Counts restart for each attempt. A
+callback can cancel an attached `CancelToken` to stop the upload.
 
 A short reader returns `Error::UnexpectedEof`. A nonempty reader can be
 consumed once across all request clones. Supply a fresh reader for each
