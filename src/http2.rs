@@ -62,6 +62,7 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 use crate::net::NetStream;
 use crate::tls::TlsStream;
+use crate::upload::Upload;
 use crate::{Request, Response};
 
 // ---------------------------------------------------------------------------
@@ -1690,14 +1691,6 @@ struct Stream {
     streamed_len: u64,
     /// True once the peer's END_STREAM has been observed.
     end_stream_recv: bool,
-    /// Outbound request body not yet written, with a cursor into it. Used by
-    /// the multiplexed driver's non-blocking sender (`pump_pending_sends`):
-    /// when a stream's send window is exhausted we leave the unsent suffix
-    /// here and move on to other streams, resuming when WINDOW_UPDATE arrives.
-    /// `None` once the whole body has been flushed (and END_STREAM emitted).
-    /// The single-stream `send_request_on` path never populates this — it
-    /// writes the body inline with its own blocking loop.
-    pending_body: Option<PendingBody>,
     /// `:status` of the final (non-1xx) response head, once received. A
     /// header block arriving after it is a trailer section.
     final_status: Option<u16>,
@@ -1731,15 +1724,6 @@ struct Stream {
     queue: VecDeque<Vec<u8>>,
 }
 
-/// A request body that is being streamed out across multiple `pump`
-/// iterations because flow control would not let it all go at once.
-struct PendingBody {
-    /// The full request body bytes.
-    bytes: Vec<u8>,
-    /// How many bytes of `bytes` have already been written to the wire.
-    sent: usize,
-}
-
 impl Stream {
     fn new(id: u32, initial_peer_window: i64, our_recv_window: i64) -> Self {
         Stream {
@@ -1752,7 +1736,6 @@ impl Stream {
             body: Vec::new(),
             streamed_len: 0,
             end_stream_recv: false,
-            pending_body: None,
             final_status: None,
             interim_count: 0,
             expected_len: None,
@@ -2162,7 +2145,7 @@ impl<S: Read + Write> Connection<S> {
     fn write_request_headers(&mut self, stream_id: u32, req: &Request) -> Result<bool> {
         self.send_priority_hint(stream_id, req.priority)?;
         let header_block = build_header_block(&mut self.encoder, req);
-        let has_body = !req.body.is_empty();
+        let has_body = req.body_len() != 0;
         let max_frame_size = self.send_frame_limit();
         let header_frames =
             fragment_header_block(stream_id, &header_block, max_frame_size, !has_body);
@@ -2190,8 +2173,8 @@ impl<S: Read + Write> Connection<S> {
         let has_body = self.write_request_headers(stream_id, req)?;
 
         if has_body {
-            let mut remaining: &[u8] = req.body.as_slice();
-            while !remaining.is_empty() {
+            let mut upload = req.upload()?;
+            while upload.remaining() > 0 {
                 // Block until both windows have budget.
                 loop {
                     let budget = {
@@ -2233,27 +2216,36 @@ impl<S: Read + Write> Connection<S> {
                     }
                 }
 
-                let max_frame_size = self.send_frame_limit();
-                let budget = self
-                    .streams
-                    .get(&stream_id)
-                    .unwrap()
-                    .send_budget(&self.conn_send_window);
-                let n = next_data_chunk_size(max_frame_size, budget, remaining.len());
-                debug_assert!(n > 0, "loop above guarantees positive budget");
-                let chunk = &remaining[..n];
-                remaining = &remaining[n..];
-                let is_last = remaining.is_empty();
-                let flags = if is_last { FLAG_END_STREAM } else { 0 };
-                write_frame_parts(&mut self.tls, F_DATA, flags, stream_id, chunk)?;
-                self.conn_send_window.consume(n);
-                let s = self.streams.get_mut(&stream_id).unwrap();
-                s.send_window.consume(n);
-                s.state = s.state.send_data(is_last)?;
+                upload.fill()?;
+                let n = self.write_upload_frame(stream_id, &upload)?;
+                self.tls.flush()?;
+                upload.advance(n);
             }
         }
         self.tls.flush()?;
         Ok(())
+    }
+
+    /// Queue one DATA frame within the current connection and stream windows.
+    /// The caller owns the upload cursor and advances it after flushing.
+    fn write_upload_frame(&mut self, id: u32, upload: &Upload<'_>) -> Result<usize> {
+        let limit = self.send_frame_limit();
+        let stream = self
+            .streams
+            .get_mut(&id)
+            .ok_or_else(|| Error::BadResponse(format!("stream {id} disappeared mid-send")))?;
+        let budget = stream.send_budget(&self.conn_send_window);
+        let n = next_data_chunk_size(limit, budget, upload.chunk().len());
+        if n == 0 {
+            return Ok(0);
+        }
+        let last = upload.remaining() == n as u64;
+        let flags = if last { FLAG_END_STREAM } else { 0 };
+        write_frame_parts(&mut self.tls, F_DATA, flags, id, &upload.chunk()[..n])?;
+        self.conn_send_window.consume(n);
+        stream.send_window.consume(n);
+        stream.state = stream.state.send_data(last)?;
+        Ok(n)
     }
 
     /// Drive the connection's read side until `stream_id` reaches a terminal
@@ -2354,119 +2346,17 @@ impl<S: Read + Write> Connection<S> {
     // driven by `run_shared_multiplexed`.
     // -----------------------------------------------------------------------
 
-    /// Write the HEADERS (+ CONTINUATION) frames for `req` on `stream_id` and
-    /// stage its request body for later, non-blocking transmission.
-    ///
-    /// Unlike [`send_request_on`], this NEVER blocks on flow control: the body
-    /// is parked in the stream's `pending_body` and drained incrementally by
-    /// [`pump_pending_sends`] as send-window budget becomes available across
-    /// all streams. Returns immediately after the HEADERS are on the wire (the
-    /// caller flushes once after staging every stream in a batch).
-    ///
-    /// `send_request_on` is the verb name; this is `stage_request_on` because
-    /// it only commits the request headers, deferring the body.
-    fn stage_request_on(&mut self, stream_id: u32, req: &Request) -> Result<()> {
-        if self.write_request_headers(stream_id, req)? {
-            if let Some(s) = self.streams.get_mut(&stream_id) {
-                s.pending_body = Some(PendingBody {
-                    bytes: req.body.clone(),
-                    sent: 0,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Write as much pending request-body DATA as the connection and per-stream
-    /// send windows currently allow, across EVERY stream with bytes left to
-    /// send. This is the non-blocking heart of multiplexed sending: each call
-    /// makes whatever forward progress the windows permit and returns; it never
-    /// waits on a WINDOW_UPDATE. When a stream's body is fully flushed its
-    /// `pending_body` is cleared and END_STREAM is emitted on the final DATA
-    /// frame. Stops once `max_bytes` of DATA have been written in this call,
-    /// so a caller that buffers the output can bound it. Returns whether any
-    /// byte was written.
-    ///
-    /// Streams are visited in ascending id order for deterministic, fair-ish
-    /// scheduling (lower ids — issued first — drain first), and to keep the
-    /// `-v` trace stable across runs.
-    fn pump_pending_sends(&mut self, max_bytes: usize, trace: &mut dyn Write) -> Result<bool> {
-        let mut wrote = false;
-        let mut written = 0usize;
-        let max_frame_size = self.send_frame_limit();
-        // Snapshot the ids with work to do so we don't borrow `self.streams`
-        // while mutating it inside the loop.
-        let mut ids: Vec<u32> = self
-            .streams
-            .iter()
-            .filter(|(_, s)| s.pending_body.is_some())
-            .map(|(id, _)| *id)
-            .collect();
-        ids.sort_unstable();
-
-        for id in ids {
-            // The stream is present (we just collected it) and is never removed
-            // mid-pump, so look it up once and drain it until the window stalls
-            // or its body is exhausted.
-            if !self.streams.contains_key(&id) {
-                continue;
-            }
-            loop {
-                if written >= max_bytes {
-                    return Ok(wrote);
-                }
-                // Recompute the budget each iteration — the conn window is
-                // shared, so an earlier stream's writes shrink it for later
-                // ones within this same pass.
-                let s = self.streams.get(&id).unwrap();
-                let budget = s.send_budget(&self.conn_send_window);
-                let Some(pb) = s.pending_body.as_ref() else {
-                    break; // body fully sent
-                };
-                let remaining = &pb.bytes[pb.sent..];
-                if remaining.is_empty() {
-                    // Defensive: an empty pending body is cleared below; this
-                    // shouldn't happen because we never stage an empty body.
-                    self.streams.get_mut(&id).unwrap().pending_body = None;
-                    break;
-                }
-                let n = next_data_chunk_size(max_frame_size, budget, remaining.len());
-                if n == 0 {
-                    // Window exhausted for this stream right now — move on to
-                    // the next one rather than blocking (no head-of-line stall).
-                    break;
-                }
-                let is_last = n == remaining.len();
-                let flags = if is_last { FLAG_END_STREAM } else { 0 };
-                write_frame_parts(&mut self.tls, F_DATA, flags, id, &remaining[..n])?;
-                self.conn_send_window.consume(n);
-                let s = self.streams.get_mut(&id).unwrap();
-                s.send_window.consume(n);
-                s.state = s.state.send_data(is_last)?;
-                let pb = s.pending_body.as_mut().unwrap();
-                pb.sent += n;
-                written += n;
-                wrote = true;
-                if is_last {
-                    s.pending_body = None;
-                    let _ = writeln!(trace, "* [stream {id}] request body sent");
-                    break;
-                }
-            }
-        }
-        Ok(wrote)
-    }
-
     /// Start queued requests until we hit the concurrency limit or run out.
     /// For each started request, open a stream, write its HEADERS, stage its
     /// body, and record the id→index mapping. Open failures are recorded as
     /// per-request errors (the request simply doesn't run).
-    fn start_queued(
+    fn start_queued<'a>(
         &mut self,
         queue: &mut VecDeque<usize>,
         id_to_idx: &mut HashMap<u32, usize>,
         results: &mut [Option<Result<Response>>],
-        reqs: &[Request],
+        reqs: &'a [Request],
+        uploads: &mut HashMap<u32, Upload<'a>>,
         trace: &mut dyn Write,
     ) {
         while let Some(&idx) = queue.front() {
@@ -2489,8 +2379,13 @@ impl<S: Read + Write> Connection<S> {
             queue.pop_front();
             let req = &reqs[idx];
             trace_request_labelled(req, id, trace);
-            if let Err(e) = self.stage_request_on(id, req) {
-                // HEADERS write failed — record the error and drop the stream.
+            let staged = req.upload().and_then(|upload| {
+                if self.write_request_headers(id, req)? {
+                    uploads.insert(id, upload);
+                }
+                Ok(())
+            });
+            if let Err(e) = staged {
                 self.streams.remove(&id);
                 results[idx] = Some(Err(e));
                 continue;
@@ -3813,8 +3708,8 @@ fn run_one_request<S: Read + Write>(
     // trace reflects exactly what `send_request_on` is about to encode.
     trace_request(req, trace);
     conn.send_request_on(stream_id, req)?;
-    if !req.body.is_empty() {
-        let _ = writeln!(trace, "* uploading {} body bytes", req.body.len());
+    if req.body_len() != 0 {
+        let _ = writeln!(trace, "* uploading {} body bytes", req.body_len());
     }
     let stream = conn.drive_until_stream_done(stream_id)?;
     // Reap any other streams that completed while we were driving this one, so
@@ -4089,8 +3984,10 @@ fn request_header_fields(req: &Request) -> (RequestPseudo, Vec<(String, String)>
             fields.push(("accept-encoding".to_string(), "gzip, deflate".to_string()));
         }
     }
-    if !req.body.is_empty() {
-        fields.push(("content-length".to_string(), req.body.len().to_string()));
+    if (req.body_len() != 0 || req.source.is_some())
+        && !fields.iter().any(|(k, _)| k == "content-length")
+    {
+        fields.push(("content-length".to_string(), req.body_len().to_string()));
     }
     (pseudo, fields)
 }
@@ -4550,6 +4447,9 @@ impl StreamFail {
     ///   idempotent (RFC 9110 §9.2.2), so a repeat is harmless even if the
     ///   server did see it.
     fn retryable(&self, reused: bool, req: &Request) -> bool {
+        if !req.can_replay_body() {
+            return false;
+        }
         match self.blame {
             Blame::Unprocessed => true,
             Blame::Connection { rx_any } => {
@@ -4679,6 +4579,16 @@ impl SharedState {
         }
     }
 
+    /// Only the thread that owns the next flush may queue upload DATA.
+    fn upload_ready(&self, id: u32) -> bool {
+        self.dead.is_none()
+            && !self.flushing
+            && self.conn.tls.0.len() < OUT_HIGH_WATER
+            && self.conn.streams.get(&id).is_some_and(|s| {
+                !s.response_complete() && s.send_budget(&self.conn.conn_send_window) > 0
+            })
+    }
+
     /// Whether a new stream could be opened right now, were there a free slot.
     fn open_for_streams(&self) -> bool {
         self.dead.is_none() && self.conn.accepts_new_streams()
@@ -4746,12 +4656,6 @@ impl SharedConn {
             // Request bodies wait for the buffer to drain.
             self.cv.notify_all();
         }
-    }
-
-    /// [`flush`](Self::flush), then take the lock again.
-    fn flush_relock<'a>(&'a self, st: StateGuard<'a>) -> StateGuard<'a> {
-        self.flush(st);
-        self.lock()
     }
 
     /// The connection is finished: fail every waiter with `err` (unless an
@@ -5079,16 +4983,15 @@ impl StreamHandle {
     /// connection's send windows allow. Stops early, successfully, if the
     /// server has already answered in full (RFC 9113 §8.1): the response
     /// stands and the rest of the body is abandoned with RST_STREAM(NO_ERROR).
-    fn upload(&self, body: &[u8], w: &mut Waiter) -> std::result::Result<(), StreamFail> {
+    fn upload(&self, req: &Request, w: &mut Waiter) -> std::result::Result<(), StreamFail> {
         let c = &*self.conn.conn;
         let id = self.id;
-        let mut off = 0;
+        let mut upload = req.upload().map_err(StreamFail::local)?;
         let mut st = c.lock();
-        while off < body.len() {
+        while upload.remaining() > 0 {
             if let Some(f) = st.failure_of(id) {
                 return Err(f);
             }
-            let limit = st.conn.send_frame_limit();
             let st_ref = &mut *st;
             let Some(s) = st_ref.conn.streams.get_mut(&id) else {
                 break; // not reached: `failure_of` reports a missing stream
@@ -5104,21 +5007,26 @@ impl StreamHandle {
                 );
                 break;
             }
-            let budget = s.send_budget(&st_ref.conn.conn_send_window);
-            if budget <= 0 || st_ref.conn.tls.0.len() >= OUT_HIGH_WATER {
+            if !st.upload_ready(id) {
                 st = w.wait(c, st, id)?;
                 continue;
             }
-            let n = next_data_chunk_size(limit, budget, body.len() - off);
-            let last = off + n == body.len();
-            let flags = if last { FLAG_END_STREAM } else { 0 };
-            let _ = write_frame_parts(&mut st_ref.conn.tls, F_DATA, flags, id, &body[off..off + n]);
-            st_ref.conn.conn_send_window.consume(n);
-            s.send_window.consume(n);
-            s.state = s.state.send_data(last).map_err(StreamFail::local)?;
-            off += n;
+            // Never run caller I/O under the shared lock. Window credit,
+            // response state and connection health can change while reading.
+            drop(st);
+            upload.fill().map_err(StreamFail::local)?;
+            st = c.lock();
+            if !st.upload_ready(id) {
+                continue;
+            }
+            let n = st
+                .conn
+                .write_upload_frame(id, &upload)
+                .map_err(StreamFail::local)?;
+            c.flush(st);
+            upload.advance(n);
             w.touch();
-            st = c.flush_relock(st);
+            st = c.lock();
         }
         c.flush(st);
         Ok(())
@@ -5219,9 +5127,9 @@ impl StreamHandle {
         trace: &mut dyn Write,
     ) -> std::result::Result<Response, StreamFail> {
         let mut w = Waiter::new(self.limits);
-        if !req.body.is_empty() {
-            self.upload(&req.body, &mut w)?;
-            let _ = writeln!(trace, "* uploading {} body bytes", req.body.len());
+        if req.body_len() != 0 {
+            self.upload(req, &mut w)?;
+            let _ = writeln!(trace, "* uploading {} body bytes", req.body_len());
         }
         let stream = self.wait_complete(&mut w)?;
         let mut resp =
@@ -5243,8 +5151,8 @@ impl StreamHandle {
         trace: &mut dyn Write,
     ) -> std::result::Result<Response, StreamFail> {
         let mut w = Waiter::new(self.limits);
-        if !req.body.is_empty() {
-            self.upload(&req.body, &mut w)?;
+        if req.body_len() != 0 {
+            self.upload(req, &mut w)?;
         }
         let (status, headers) = self.wait_head(&mut w)?;
         *started = true;
@@ -5688,10 +5596,10 @@ fn shared_open_reader(
     loop {
         let acq = acquire_stream(via, req, eligible, fresh_only, true, trace)?;
         let mut w = Waiter::new(acq.stream.limits);
-        let head = if req.body.is_empty() {
+        let head = if req.body_len() == 0 {
             Ok(())
         } else {
-            acq.stream.upload(&req.body, &mut w)
+            acq.stream.upload(req, &mut w)
         }
         .and_then(|()| acq.stream.wait_head(&mut w));
         match head {
@@ -5876,6 +5784,9 @@ fn run_shared_multiplexed(
     // Indices not yet started, in order.
     let mut queue: VecDeque<usize> = (0..reqs.len()).collect();
     let mut w = Waiter::new(Limits::of(&reqs[0]));
+    // Owned by this batch, never by the shared connection. No reader or
+    // progress callback runs under the connection lock.
+    let mut uploads = HashMap::new();
 
     let mut st = c.lock();
     loop {
@@ -5925,31 +5836,69 @@ fn run_shared_multiplexed(
                 results[idx] = Some(Err(clone_error(e)));
             }
         } else {
-            // Start queued requests in whatever slots are free, then send
-            // what body DATA the windows (and the output buffer) allow.
-            st.conn
-                .start_queued(&mut queue, &mut id_to_idx, &mut results, reqs, &mut tbuf);
-            let room = OUT_HIGH_WATER.saturating_sub(st.conn.tls.0.len());
-            if room > 0 {
-                if let Err(e) = st.conn.pump_pending_sends(room, &mut tbuf) {
-                    for (id, idx) in id_to_idx.drain() {
-                        st.reset_stream(id, ERR_CANCEL);
-                        results[idx] = Some(Err(clone_error(&e)));
-                    }
-                }
-            }
+            st.conn.start_queued(
+                &mut queue,
+                &mut id_to_idx,
+                &mut results,
+                reqs,
+                &mut uploads,
+                &mut tbuf,
+            );
         }
+
+        // Round-robin across streams with credit, one bounded DATA frame
+        // apiece. Re-check credit after each potentially blocking read.
+        let mut ready: Vec<u32> = uploads
+            .keys()
+            .copied()
+            .filter(|id| st.upload_ready(*id))
+            .collect();
+        ready.sort_unstable();
 
         // Anything to do with the lock released? Then do it and look again:
         // the wait below must follow the checks above with the lock held.
         let unsent = !st.conn.tls.0.is_empty() && !st.flushing;
-        if !done.is_empty() || !tbuf.is_empty() || unsent {
+        if !done.is_empty() || !tbuf.is_empty() || unsent || !ready.is_empty() {
             if !done.is_empty() || unsent {
                 w.touch();
             }
             c.cv.notify_all(); // slots may have come free
             c.flush(st);
             let _ = trace.write_all(&tbuf);
+            uploads.retain(|id, _| id_to_idx.contains_key(id));
+            for id in ready {
+                let Some(upload) = uploads.get_mut(&id) else {
+                    continue;
+                };
+                if !c.lock().upload_ready(id) {
+                    continue;
+                }
+                let result = upload.fill().and_then(|()| {
+                    let mut guard = c.lock();
+                    if !guard.upload_ready(id) {
+                        return Ok(());
+                    }
+                    let n = guard.conn.write_upload_frame(id, upload)?;
+                    c.flush(guard);
+                    upload.advance(n);
+                    w.touch();
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    let mut guard = c.lock();
+                    guard.reset_stream(id, ERR_CANCEL);
+                    guard.failures.remove(&id);
+                    c.cv.notify_all();
+                    c.flush(guard);
+                    if let Some(idx) = id_to_idx.remove(&id) {
+                        results[idx] = Some(Err(e));
+                    }
+                    uploads.remove(&id);
+                } else if upload.remaining() == 0 {
+                    uploads.remove(&id);
+                    let _ = writeln!(trace, "* [stream {id}] request body sent");
+                }
+            }
             for (idx, id, stream) in done {
                 let mut built = build_response_from_stream_labelled(
                     stream,
@@ -9730,6 +9679,39 @@ mod tests {
             assert_eq!(srv.accepted(), 1);
         }
 
+        #[test]
+        fn reader_uploads_cross_flow_control_windows_and_isolate_short_sources() {
+            let srv = serve(&[], standard);
+            let bytes = pattern(42, 200_000);
+            let req = || {
+                srv.get("/stream")
+                    .method("PUT")
+                    .body_reader(io::Cursor::new(bytes.clone()), bytes.len() as u64)
+            };
+            let mut want = b"PUT /stream 200000:".to_vec();
+            want.extend_from_slice(&bytes);
+            let (_, fields) = request_header_fields(&req().header("Content-Length", "200000"));
+            assert_eq!(
+                fields.iter().filter(|(k, _)| k == "content-length").count(),
+                1
+            );
+            assert_eq!(req().send().unwrap().body, want);
+            assert_eq!(read_all(req().send_reader().unwrap()).unwrap(), want);
+            let mut out = Vec::new();
+            req()
+                .send_download(&mut out, None, &mut io::sink())
+                .unwrap();
+            assert_eq!(out, want);
+            let short = || srv.get("/short").method("POST").body_reader(io::empty(), 8);
+            assert!(matches!(short().send(), Err(Error::UnexpectedEof)));
+            let mut batch = crate::send_multiplexed(vec![req(), short(), req()]).into_iter();
+            assert_eq!(batch.next().unwrap().unwrap().body, want);
+            assert!(matches!(batch.next().unwrap(), Err(Error::UnexpectedEof)));
+            assert_eq!(batch.next().unwrap().unwrap().body, want);
+            assert_eq!(srv.get("/body/4/4").send().unwrap().body, pattern(4, 4));
+            assert_eq!(srv.accepted(), 1);
+        }
+
         /// Request bodies larger than the send windows interleave: each
         /// waits for its own window, none for the other to finish.
         #[test]
@@ -10810,6 +10792,20 @@ mod tests {
                 .unwrap()
                 .ca_bundle(ca.to_str().unwrap())
                 .read_timeout(Some(T))
+        }
+
+        #[test]
+        fn unshared_tls_h2_upload_reader() {
+            let (port, _, _) = serve_tls();
+            let ca = crate::tls::test_server::ca_file();
+            let bytes = pattern(33, 180_000);
+            let resp = tls_req("PUT", port, "/echo", &ca)
+                .body_reader(io::Cursor::new(bytes.clone()), bytes.len() as u64)
+                .send()
+                .unwrap();
+            assert_eq!(resp.version, "HTTP/2");
+            assert_eq!(resp.body, bytes);
+            let _ = std::fs::remove_file(&ca);
         }
 
         /// `send_reader` over real TLS with ALPN: HTTP/2 is negotiated, the

@@ -221,6 +221,19 @@ impl PurecryptoEngine {
         Ok(e)
     }
 
+    /// Write one bounded HTTP upload chunk on an already verified session.
+    /// Propagate encryption and transport errors before accepting more input.
+    pub(crate) fn write_chunk(&mut self, bytes: &[u8], out: &mut dyn std::io::Write) -> Result<()> {
+        self.conn.send(bytes).map_err(pc_err)?;
+        loop {
+            let record = self.conn.pop().map_err(pc_err)?;
+            if record.is_empty() {
+                return Ok(());
+            }
+            out.write_all(&record)?;
+        }
+    }
+
     /// Update the cached handshake-completion flag from the engine's status.
     fn refresh_done(&mut self) -> Result<()> {
         if matches!(

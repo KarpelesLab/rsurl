@@ -48,6 +48,7 @@ pub struct Request {
     pub(crate) url: Url,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) body: Vec<u8>,
+    pub(crate) source: Option<crate::upload::Source>,
     /// AWS SigV4 signing parameters ([`Request::aws_sigv4`]), applied per hop
     /// at send time by [`Request::apply_aws_sigv4`].
     pub(crate) aws_sigv4: Option<crate::sigv4::SigV4Spec>,
@@ -339,6 +340,7 @@ impl Request {
             url: Url::parse(url)?,
             headers: Vec::new(),
             body: Vec::new(),
+            source: None,
             connect_timeout: Some(Duration::from_secs(30)),
             read_timeout: Some(Duration::from_secs(60)),
             http_version_pref: HttpVersionPref::Auto,
@@ -429,6 +431,7 @@ impl Request {
         }
         self.cancel_check()?;
         crate::net::op_timeout(self.deadline, None)?;
+        self.validate_upload()?;
         self.url.set_idn(self.idn)?;
         self.apply_proxy_resolver()
     }
@@ -551,7 +554,7 @@ impl Request {
     }
 
     /// `Err(Error::Cancelled)` if a cancel token is attached and cancelled.
-    fn cancel_check(&self) -> Result<()> {
+    pub(crate) fn cancel_check(&self) -> Result<()> {
         match &self.cancel {
             Some(t) if t.is_cancelled() => Err(Error::Cancelled),
             _ => Ok(()),
@@ -710,6 +713,7 @@ impl Request {
     }
 
     pub fn body<B: Into<Vec<u8>>>(mut self, body: B) -> Self {
+        self.source = None;
         self.body = body.into();
         self
     }
@@ -1306,9 +1310,9 @@ impl Request {
                     return Ok(resp);
                 }
                 Err(e)
-                    if fallback
-                        .as_ref()
-                        .is_some_and(|fb| h3_should_fall_back(&e, &fb.method)) =>
+                    if fallback.as_ref().is_some_and(|fb| {
+                        fb.can_replay_body() && h3_should_fall_back(&e, &fb.method)
+                    }) =>
                 {
                     let _ = writeln!(trace, "* HTTP/3 failed ({e}); falling back");
                     return fallback
@@ -2312,9 +2316,8 @@ struct H1Opened {
 /// is retried once on a fresh dial. Past the head nothing is ever replayed.
 fn open_h1_stream(req: &Request, trace: &mut dyn Write) -> Result<H1Opened> {
     let https = req.url.scheme == "https";
-    // Built once: a stale-connection retry resends exactly the same bytes.
-    let mut request_bytes = Vec::new();
-    write_request(&mut request_bytes, req, via_plain_http_proxy(req), trace)?;
+    // A stale-connection retry reuses the head and opens a fresh body cursor.
+    let request_bytes = request_head(req, via_plain_http_proxy(req), trace)?;
 
     let may_pool = h1_pool_eligible(req);
     if may_pool {
@@ -2340,6 +2343,7 @@ fn open_h1_stream(req: &Request, trace: &mut dyn Write) -> Result<H1Opened> {
                         tls,
                     })
                 }
+                Err(e) if !req.can_replay_body() => return Err(e),
                 Err(e) => match stale_or_hard(e) {
                     PooledError::Stale(why) => {
                         let _ =
@@ -2398,8 +2402,8 @@ fn open_h1_stream(req: &Request, trace: &mut dyn Write) -> Result<H1Opened> {
 /// ([`head_is_reusable`]). A response without a body is complete on return, its
 /// connection already back in the pool.
 fn start_h1_stream(
-    socket: H1Socket,
-    transport: H1Transport,
+    mut socket: H1Socket,
+    mut transport: H1Transport,
     req: &Request,
     request_bytes: Vec<u8>,
     may_pool: bool,
@@ -2407,7 +2411,11 @@ fn start_h1_stream(
     trace: &mut dyn Write,
 ) -> Result<(ResponseHead, H1Stream, Option<TlsInfo>)> {
     let method = effective_method(req);
-    let exchange = ClientExchange::new_streaming(&method, request_bytes);
+    let engine = match &mut transport {
+        H1Transport::Plain => None,
+        H1Transport::Tls(engine) => Some(engine.as_mut()),
+    };
+    let exchange = begin_exchange(req, request_bytes, socket.stream(), engine)?;
     let (machine, tls) = match transport {
         H1Transport::Plain => (H1Machine::Plain(Box::new(exchange)), None),
         H1Transport::Tls(engine) => {
@@ -2604,12 +2612,14 @@ fn redirect_request(
     if to_get {
         next.method = "GET".to_string();
         next.body = Vec::new();
+        next.source = None;
         next.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("content-type")
                 && !k.eq_ignore_ascii_case("content-length")
                 && !k.eq_ignore_ascii_case("transfer-encoding")
         });
     }
+    next.validate_upload()?;
     Ok(next)
 }
 
@@ -2647,8 +2657,8 @@ fn send_plain(req: Request, trace: &mut dyn Write) -> Result<Response> {
 /// The plaintext HTTP/1.1 transfer, driven by the sans-IO core
 /// ([`crate::proto::http1`] + [`crate::io::blocking`]) instead of the legacy
 /// inline `read_head`/`read_body`/`read_chunked` loop. The shared
-/// [`write_request`] still builds the request bytes (method, Host, auth,
-/// headers, body) and [`maybe_decode_body`] still applies `Content-Encoding`
+/// [`request_head`] builds the request headers, [`begin_exchange`] sends
+/// any upload, and [`maybe_decode_body`] still applies `Content-Encoding`
 /// decoding, so only the wire read/write loop differs.
 ///
 /// This is the live `http://` path as of cutover P3 ([`send_plain`] routes here).
@@ -2669,6 +2679,7 @@ fn send_plain_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response>
                 // on, so replaying it (e.g. a POST) is unsafe. Like curl, only
                 // retry a reused connection when no response arrived at all.
                 Err(e) if started => return Err(e),
+                Err(e) if !req.can_replay_body() => return Err(e),
                 Err(e) => match stale_or_hard(e) {
                     PooledError::Stale(why) => {
                         let _ =
@@ -2760,7 +2771,7 @@ where
 /// the socket in the core pool for reuse. `timing` carries `(start, namelookup,
 /// connect)` for a fresh dial and is `None` when reusing a pooled socket (which,
 /// like the legacy pooled path, records no per-hop timing). The shared
-/// [`write_request`]/[`maybe_decode_body`] still build the request and decode
+/// [`request_head`]/[`maybe_decode_body`] still build the request and decode
 /// `Content-Encoding`; only the wire read/write loop is the sans-IO core.
 fn run_plain_core(
     mut stream: TcpStream,
@@ -2770,13 +2781,11 @@ fn run_plain_core(
     started: &mut bool,
     trace: &mut dyn Write,
 ) -> Result<Response> {
-    let mut request_bytes = Vec::new();
-    write_request(&mut request_bytes, req, via_plain_http_proxy(req), trace)?;
+    let request_bytes = request_head(req, via_plain_http_proxy(req), trace)?;
 
-    let method = effective_method(req);
-    let mut exchange = ClientExchange::new_streaming(&method, request_bytes);
     let start = timing.map(|(s, _, _)| s);
     let cancel = register_cancel(req, &stream);
+    let mut exchange = begin_exchange(req, request_bytes, &mut stream, None)?;
     let (head, body, core_timing) =
         DeadlineStream::with_deadline(&mut stream, req.deadline, req.read_timeout, |io| {
             drive_collect(&mut exchange, io, start, started, trace)
@@ -2847,6 +2856,7 @@ fn send_https_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response>
                 Ok(resp) => return Ok(resp),
                 // See `send_plain_via_core`: never replay once a response began.
                 Err(e) if started => return Err(e),
+                Err(e) if !req.can_replay_body() => return Err(e),
                 Err(e) => match stale_or_hard(e) {
                     PooledError::Stale(why) => {
                         let _ = writeln!(
@@ -2936,7 +2946,7 @@ fn run_https_core(
     // pin/callback-free (see `tls_pool_eligible`).
     let start = timing.map(|(s, _, _)| s);
     let mut appconnect = None;
-    let engine = match engine_in {
+    let mut engine = match engine_in {
         Some(e) => e,
         None => {
             let engine = core_tls_handshake(&mut tcp, req, trace)?;
@@ -2944,10 +2954,9 @@ fn run_https_core(
             engine
         }
     };
-    let mut request_bytes = Vec::new();
-    write_request(&mut request_bytes, req, false, trace)?;
+    let request_bytes = request_head(req, false, trace)?;
     let method = effective_method(req);
-    let exchange = ClientExchange::new_streaming(&method, request_bytes);
+    let exchange = begin_exchange(req, request_bytes, &mut tcp, Some(&mut engine))?;
     let mut tls = crate::proto::tls::TlsClient::new(engine, exchange);
     let (head, body, core_timing) =
         DeadlineStream::with_deadline(&mut tcp, req.deadline, req.read_timeout, |io| {
@@ -3549,7 +3558,7 @@ fn send_https(req: Request, trace: &mut dyn Write) -> Result<Response> {
             let _ = writeln!(trace, "* Trying HTTP/3 (QUIC)...");
             match crate::http3::send(req.clone(), trace) {
                 Ok(resp) => return Ok(resp),
-                Err(e) if h3_should_fall_back(&e, &req.method) => {
+                Err(e) if req.can_replay_body() && h3_should_fall_back(&e, &req.method) => {
                     let _ = writeln!(trace, "* HTTP/3 failed ({e}), falling back to HTTP/2/1.1");
                     // Fall through to the Auto path (h2, then http/1.1).
                 }
@@ -4002,12 +4011,55 @@ fn validate_method(method: &str) -> Result<()> {
     Ok(())
 }
 
+/// With a body, send the head and bounded chunks over the established
+/// transport before handing the same connection to the response machine.
+/// A failed upload drops the socket and cannot leave it in the pool.
+fn begin_exchange(
+    req: &Request,
+    head: Vec<u8>,
+    socket: &mut dyn NetStream,
+    mut tls: Option<&mut crate::pool::CoreTlsEngine>,
+) -> Result<ClientExchange> {
+    let method = effective_method(req);
+    if req.body_len() == 0 {
+        return Ok(ClientExchange::new_streaming(&method, head));
+    }
+    let upload = req.upload()?;
+    DeadlineStream::with_deadline(socket, req.deadline, req.read_timeout, |io| {
+        let mut write = |chunk: &[u8]| -> Result<()> {
+            if let Some(engine) = tls.as_deref_mut() {
+                engine.write_chunk(chunk, io)?;
+            } else {
+                io.write_all(chunk)?;
+            }
+            io.flush()?;
+            Ok(())
+        };
+        write(&head)?;
+        upload.send_all(write)
+    })?;
+    Ok(ClientExchange::new_streaming(&method, Vec::new()))
+}
+
+/// Connectors that expose the plaintext side of the stream directly.
 fn write_request<W: Write>(
     mut w: W,
     req: &Request,
     absolute_form: bool,
     trace: &mut dyn Write,
 ) -> Result<()> {
+    let head = request_head(req, absolute_form, trace)?;
+    let upload = req.upload()?;
+    w.write_all(&head)?;
+    w.flush()?;
+    upload.send_all(|bytes| {
+        w.write_all(bytes)?;
+        w.flush()?;
+        Ok(())
+    })
+}
+
+fn request_head(req: &Request, absolute_form: bool, trace: &mut dyn Write) -> Result<Vec<u8>> {
     // Validate everything that lands on the request line / header block before
     // emitting a single byte, so nothing carrying CR/LF can reach the socket.
     let method = effective_method(req);
@@ -4111,8 +4163,9 @@ fn write_request<W: Write>(
     let method_takes_body = ["POST", "PUT", "PATCH"]
         .iter()
         .any(|m| method.eq_ignore_ascii_case(m));
-    if !have_clen && !have_te && (!req.body.is_empty() || method_takes_body) {
-        write!(&mut buf, "Content-Length: {}\r\n", req.body.len())?;
+    if !have_clen && !have_te && (req.body_len() != 0 || req.source.is_some() || method_takes_body)
+    {
+        write!(&mut buf, "Content-Length: {}\r\n", req.body_len())?;
     }
     // No explicit `Connection:` header: HTTP/1.1's default is keep-alive,
     // which is what we want for the connection pool. Servers that don't
@@ -4130,13 +4183,10 @@ fn write_request<W: Write>(
         let _ = writeln!(trace, "> {line}");
     }
 
-    w.write_all(&buf)?;
-    if !req.body.is_empty() {
-        let _ = writeln!(trace, "* uploading {} body bytes", req.body.len());
-        w.write_all(&req.body)?;
+    if req.body_len() != 0 {
+        let _ = writeln!(trace, "* uploading {} body bytes", req.body_len());
     }
-    w.flush()?;
-    Ok(())
+    Ok(buf)
 }
 
 /// Read one line (through and including the terminating `\n`) into `buf`,
@@ -6362,6 +6412,65 @@ mod tests {
         // Overflowing hex sizes are rejected, not wrapped.
         let mut r = io::Cursor::new(b"1FFFFFFFFFFFFFFFF\r\n".to_vec());
         assert!(matches!(read_chunked(&mut r), Err(Error::BadResponse(_))));
+    }
+
+    #[test]
+    fn upload_reader_keeps_u64_length_and_stops_on_early_eof() {
+        let req = Request::new("PUT", "http://example.com/")
+            .unwrap()
+            .body_reader(io::Cursor::new(b"few"), 1u64 << 32);
+        let mut wire = Vec::new();
+        let err = write_request(&mut wire, &req, false, &mut io::sink()).unwrap_err();
+        assert!(matches!(err, Error::UnexpectedEof));
+        assert!(String::from_utf8(wire)
+            .unwrap()
+            .contains("Content-Length: 4294967296\r\n"));
+    }
+
+    #[test]
+    fn upload_reader_over_connect_and_tls() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let timeout = Duration::from_secs(10);
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(timeout)).unwrap();
+            let connect = read_request(&mut tcp).unwrap();
+            assert!(connect.starts_with("CONNECT localhost:443 "));
+            tcp.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            let mut tls = crate::tls::test_server::accept_trusted(&tcp).unwrap();
+            let mut input = BufReader::new(&mut tls);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(input.read_line(&mut head).unwrap(), 0);
+            }
+            assert!(head.starts_with("PUT /file HTTP/1.1\r\n"));
+            assert!(head.contains("Content-Length: 100000\r\n"));
+            let mut body = vec![0; 100_000];
+            input.read_exact(&mut body).unwrap();
+            assert!(body.iter().all(|b| *b == 42));
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            tls.flush().unwrap();
+            drop(tls);
+            crate::test_support::graceful_close(&mut tcp);
+        });
+        let ca = crate::tls::test_server::ca_file();
+        let mut response = Request::new("PUT", "https://localhost/file")
+            .unwrap()
+            .proxy(&proxy)
+            .unwrap()
+            .http11_only()
+            .ca_bundle(ca.to_str().unwrap())
+            .read_timeout(Some(timeout))
+            .body_reader(io::repeat(42), 100_000)
+            .send_reader()
+            .unwrap();
+        let mut body = String::new();
+        response.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "ok");
+        server.join().unwrap();
+        let _ = std::fs::remove_file(ca);
     }
 
     // The proxy withholds the end of the body until the caller has actually

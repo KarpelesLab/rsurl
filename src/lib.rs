@@ -72,6 +72,8 @@ mod telnet;
 pub mod tmpfile;
 #[cfg(not(target_arch = "wasm32"))]
 mod transfer;
+#[cfg(not(target_arch = "wasm32"))]
+mod upload;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_support;

@@ -132,6 +132,29 @@ println!("{} {}", resp.status, resp.reason);
 println!("{}", String::from_utf8_lossy(&resp.body));
 ```
 
+### Streaming uploads
+
+Use a blocking `Request` to send a file with a known length. The sender
+reads at most 16 KiB at a time and sets `Content-Length` automatically.
+
+```rust
+let file = std::fs::File::open("archive.tar")?;
+let len = file.metadata()?.len();
+let response = rsurl::Request::new("PUT", "https://example.com/archive")?
+    .body_reader(file, len)
+    .send()?;
+```
+
+A short reader returns `Error::UnexpectedEof`. A nonempty reader can be
+consumed once across all request clones. Supply a fresh reader for each
+retry. A redirect that needs to resend a consumed reader fails before the
+next request. A redirect that switches to GET drops the body.
+
+For automatic replay, use `.body_blob(blob)` with a `TempBlob`. Each attempt
+starts at byte zero, including when the blob has spilled to disk. Both
+streaming builders reject conflicting framing headers and currently require
+Digest and AWS SigV4 signing to be disabled.
+
 ### Response body as a `Read` (raw / streaming)
 
 Besides the buffered, transparently-decoded `Response::body`, a body can be

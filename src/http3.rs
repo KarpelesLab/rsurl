@@ -640,8 +640,8 @@ fn send_inner(
             .min(MAX_TOTAL_DEADLINE),
     };
     write_request(&mut conn, &wire, request_stream, &req, trace)?;
-    if !req.body.is_empty() {
-        let _ = writeln!(trace, "* uploading {} body bytes", req.body.len());
+    if req.body_len() != 0 {
+        let _ = writeln!(trace, "* uploading {} body bytes", req.body_len());
     }
     pump(&mut conn, &*sock, peer, dial_start)?;
 
@@ -1487,8 +1487,10 @@ fn write_request(
             fields.push(("accept-encoding".into(), "gzip, deflate".into()));
         }
     }
-    if !req.body.is_empty() {
-        fields.push(("content-length".into(), req.body.len().to_string()));
+    if (req.body_len() != 0 || req.source.is_some())
+        && !fields.iter().any(|(k, _)| k == "content-length")
+    {
+        fields.push(("content-length".into(), req.body_len().to_string()));
     }
 
     // Verbose `>` request trace, mirroring HTTP/1.1 + HTTP/2: a request line
@@ -1519,13 +1521,16 @@ fn write_request(
     let mut out = Vec::with_capacity(qpack_payload.len() + 16);
     Frame::encode_header(frame_type::HEADERS, qpack_payload.len() as u64, &mut out);
     out.extend_from_slice(&qpack_payload);
-    if !req.body.is_empty() {
-        Frame::encode_header(frame_type::DATA, req.body.len() as u64, &mut out);
-    }
+    let upload = req.upload()?;
     write_all_pumped(conn, wire, sid, &out)?;
-    if !req.body.is_empty() {
-        write_all_pumped(conn, wire, sid, &req.body)?;
-    }
+    upload.send_all(|chunk| {
+        out.clear();
+        Frame::encode_header(frame_type::DATA, chunk.len() as u64, &mut out);
+        write_all_pumped(conn, wire, sid, &out)?;
+        write_all_pumped(conn, wire, sid, chunk)?;
+        pump_once(conn, wire.sock, wire.peer, false, wire.start)?;
+        Ok(())
+    })?;
     conn.finish(sid)
         .map_err(|e| Error::BadResponse(format!("http3: stream finish: {e:?}")))?;
     Ok(())
