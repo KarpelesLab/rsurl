@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.26](https://github.com/KarpelesLab/rsurl/compare/v0.1.25...v0.1.26) - 2026-12-30
+
+### Added
+
+- *(http)* report upload progress after successful body writes
+- *(http)* stream known-length readers and replayable TempBlob uploads
+- *(tmpfile)* add independent seekable readers for memory and file-backed blobs
+
 ## [0.1.25](https://github.com/KarpelesLab/rsurl/compare/v0.1.24...v0.1.25) - 2026-12-30
 
 ### Added
