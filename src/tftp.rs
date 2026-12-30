@@ -222,7 +222,7 @@ pub(crate) fn fetch_with(url: &Url, cfg: &crate::net::NetConfig) -> Result<Vec<u
 
     loop {
         if Instant::now() >= deadline {
-            return Err(Error::BadResponse(format!(
+            return Err(Error::timeout(format!(
                 "tftp: transfer exceeded {}s deadline",
                 MAX_TOTAL_DURATION.as_secs()
             )));
@@ -240,7 +240,7 @@ pub(crate) fn fetch_with(url: &Url, cfg: &crate::net::NetConfig) -> Result<Vec<u
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) {
                     if retries >= MAX_RETRIES {
-                        return Err(Error::UnexpectedEof);
+                        return Err(Error::Io(e));
                     }
                     retries += 1;
                     socket.send_to(&last_packet, last_dest)?;
@@ -396,7 +396,7 @@ pub(crate) fn store_with(url: &Url, data: &[u8], cfg: &crate::net::NetConfig) ->
 
     loop {
         if Instant::now() >= deadline {
-            return Err(Error::BadResponse(format!(
+            return Err(Error::timeout(format!(
                 "tftp: transfer exceeded {}s deadline",
                 MAX_TOTAL_DURATION.as_secs()
             )));
@@ -413,7 +413,7 @@ pub(crate) fn store_with(url: &Url, data: &[u8], cfg: &crate::net::NetConfig) ->
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) {
                     if retries >= MAX_RETRIES {
-                        return Err(Error::UnexpectedEof);
+                        return Err(Error::Io(e));
                     }
                     retries += 1;
                     socket.send_to(&last_packet, last_dest)?;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
-use crate::net::{Connector, DirectConnector, NetStream};
+use crate::net::{Connector, DeadlineStream, DirectConnector, NetStream};
 use crate::proto::http1::{ClientExchange, Event as Http1Event};
 use crate::url::Url;
 
@@ -73,6 +73,8 @@ pub struct Request {
     /// `--max-time`. `None` means no cap beyond `connect_timeout` /
     /// `read_timeout`.
     pub(crate) max_time: Option<Duration>,
+    /// Started on dispatch, shared by every redirect, retry and fallback.
+    pub(crate) deadline: Option<std::time::Instant>,
     /// Optional outbound HTTP proxy (the legacy absolute-form / `CONNECT`
     /// path). Set for `http://` proxies; `socks*`/`https://` proxies and
     /// caller-supplied transports go through [`Request::connector`] instead.
@@ -346,6 +348,7 @@ impl Request {
             verify_tls: true,
             ca_bundle: None,
             max_time: None,
+            deadline: None,
             proxy: None,
             no_proxy: Vec::new(),
             proxy_spec: None,
@@ -416,9 +419,23 @@ impl Request {
         self
     }
 
+    /// Establish a single budget for the transfer and normalise the host
+    /// before asking the proxy policy. Safe to repeat on protocol fallback.
+    pub(crate) fn prepare(&mut self) -> Result<()> {
+        if self.deadline.is_none() {
+            self.deadline = self
+                .max_time
+                .and_then(|d| std::time::Instant::now().checked_add(d));
+        }
+        self.cancel_check()?;
+        crate::net::op_timeout(self.deadline, None)?;
+        self.url.set_idn(self.idn)?;
+        self.apply_proxy_resolver()
+    }
+
     /// Consume the policy even on a direct decision. A fallback must use the
     /// same route, and the pool needs only the resolved transport.
-    pub(crate) fn apply_proxy_resolver(&mut self) -> Result<()> {
+    fn apply_proxy_resolver(&mut self) -> Result<()> {
         let Some(resolver) = self.proxy_resolver.take() else {
             return Ok(());
         };
@@ -1103,8 +1120,7 @@ impl Request {
     /// trace of the connection / request / head to `trace`.
     pub fn send_reader_traced(self, trace: &mut dyn Write) -> Result<BodyReader> {
         let mut req = self;
-        req.url.set_idn(req.idn)?;
-        req.apply_proxy_resolver()?;
+        req.prepare()?;
         let streamable = matches!(req.url.scheme.as_str(), "http" | "https")
             && !matches!(req.http_version_pref, HttpVersionPref::Http3Only);
         if !streamable {
@@ -1190,9 +1206,7 @@ impl Request {
         trace: &mut dyn Write,
         mut on_head: Option<HeadObserver>,
     ) -> Result<Response> {
-        self.cancel_check()?;
-        self.url.set_idn(self.idn)?;
-        self.apply_proxy_resolver()?;
+        self.prepare()?;
         self.select_hop_connector();
         // HTTP/1.1 handles forwarding and CONNECT as well as the stream
         // supplied by a SOCKS, HTTPS-proxy or custom connector.
@@ -1507,12 +1521,7 @@ impl Request {
         mut jar: Option<&mut crate::cookie::CookieJar>,
     ) -> Result<Response> {
         let mut req = self;
-        // Normalise the host to ASCII/punycode (IDN) once up front, so DNS,
-        // the `Host:` header, TLS SNI, and cookie matching all see the same
-        // ASCII host. Redirect targets are normalised the same way below.
-        req.url.set_idn(req.idn)?;
-        // Resolve the proxy for the request URL (once) before dispatching.
-        req.apply_proxy_resolver()?;
+        req.prepare()?;
         // For Digest auth, withhold the Basic credentials so the first request
         // goes out unauthenticated; we answer the 401 challenge below.
         let digest_creds = if req.auth_digest {
@@ -1523,7 +1532,6 @@ impl Request {
         // Digest answers: the first 401, plus one retry when the server says
         // our nonce merely went stale (`stale=true`, RFC 7616 §3.3).
         let mut digest_attempts = 0u8;
-        let deadline = req.max_time.map(|d| std::time::Instant::now() + d);
         let mut hops_left = req.max_redirs;
         let mut first_hop = true;
         loop {
@@ -1531,13 +1539,7 @@ impl Request {
             // Confine jar use to the first request when the caller opted out of
             // carrying cookies across redirect hops.
             let use_jar = req.jar_through_redirects || first_hop;
-            // Honour --max-time before each hop (the per-socket timeout
-            // already handles the in-flight case).
-            if let Some(end) = deadline {
-                if std::time::Instant::now() >= end {
-                    return Err(Error::BadResponse("operation timed out".into()));
-                }
-            }
+            crate::net::op_timeout(req.deadline, None)?;
             let mut snapshot = req.clone();
             // Jar-managed Cookie: header. We always strip prior Cookie:
             // entries from the snapshot before re-injecting from the jar,
@@ -2110,6 +2112,8 @@ struct H1Stream {
     /// the end of the body, or dropped after a failure.
     conn: Option<(H1Socket, H1Machine)>,
     pump: crate::io::blocking::Pump,
+    deadline: Option<std::time::Instant>,
+    read_timeout: Option<Duration>,
     /// Body bytes decoded off the wire and not yet handed to the reader.
     chunk: Vec<u8>,
     pos: usize,
@@ -2135,10 +2139,12 @@ impl H1Stream {
         let Some((tcp, machine)) = self.conn.as_mut() else {
             return Ok(None);
         };
-        match machine {
-            H1Machine::Plain(m) => self.pump.next_event(&mut **m, tcp.stream()),
-            H1Machine::Tls(m) => self.pump.next_event(&mut **m, tcp.stream()),
-        }
+        DeadlineStream::with_deadline(tcp.stream(), self.deadline, self.read_timeout, |io| {
+            match machine {
+                H1Machine::Plain(m) => self.pump.next_event(&mut **m, io),
+                H1Machine::Tls(m) => self.pump.next_event(&mut **m, io),
+            }
+        })
     }
 
     /// Take everything the machine has already decoded, without reading the
@@ -2224,11 +2230,7 @@ impl H1Stream {
                     // The caller's read timeout leaves the exchange intact, so
                     // the read can be retried; anything else is fatal to the
                     // connection, which must then never be pooled.
-                    let timed_out = matches!(&e, Error::Io(io_err) if matches!(
-                        io_err.kind(),
-                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                    ));
-                    if !timed_out {
+                    if !e.is_timeout() {
                         self.conn = None;
                         self.cancel = None;
                     }
@@ -2423,6 +2425,8 @@ fn start_h1_stream(
     let mut body = H1Stream {
         conn: Some((socket, machine)),
         pump: crate::io::blocking::Pump::new(),
+        deadline: req.deadline,
+        read_timeout: req.read_timeout,
         chunk: Vec::new(),
         pos: 0,
         done: false,
@@ -2465,6 +2469,16 @@ fn h1_pool_checkout(req: &Request) -> Option<(TcpStream, H1Transport)> {
 /// exchange in a [`TlsClient`](crate::proto::tls::TlsClient), exactly like one
 /// checked out of the pool.
 fn core_tls_handshake(
+    tcp: &mut dyn NetStream,
+    req: &Request,
+    trace: &mut dyn Write,
+) -> Result<crate::pool::CoreTlsEngine> {
+    DeadlineStream::with_deadline(tcp, req.deadline, req.read_timeout, |io| {
+        handshake_over(io, req, trace)
+    })
+}
+
+fn handshake_over(
     tcp: &mut dyn NetStream,
     req: &Request,
     trace: &mut dyn Write,
@@ -2668,7 +2682,7 @@ fn send_plain_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response>
     }
 
     let start = std::time::Instant::now();
-    let (stream, _cancel_guard, namelookup) = tcp_connect_cancellable(req, trace)?;
+    let (stream, namelookup) = tcp_connect_inner(req, trace)?;
     let connect = start.elapsed();
     run_plain_core(
         stream,
@@ -2762,8 +2776,12 @@ fn run_plain_core(
     let method = effective_method(req);
     let mut exchange = ClientExchange::new_streaming(&method, request_bytes);
     let start = timing.map(|(s, _, _)| s);
+    let cancel = register_cancel(req, &stream);
     let (head, body, core_timing) =
-        drive_collect(&mut exchange, &mut stream, start, started, trace)?;
+        DeadlineStream::with_deadline(&mut stream, req.deadline, req.read_timeout, |io| {
+            drive_collect(&mut exchange, io, start, started, trace)
+        })?;
+    drop(cancel);
 
     let wire_len = body.len();
     let _ = writeln!(trace, "* Received {wire_len} body bytes");
@@ -2845,7 +2863,7 @@ fn send_https_via_core(req: &Request, trace: &mut dyn Write) -> Result<Response>
     }
 
     let start = std::time::Instant::now();
-    let (tcp, _cancel_guard, namelookup) = tcp_connect_cancellable(req, trace)?;
+    let (tcp, namelookup) = tcp_connect_inner(req, trace)?;
     let connect = start.elapsed();
     run_https_core(
         tcp,
@@ -2909,6 +2927,7 @@ fn run_https_core(
     started: &mut bool,
     trace: &mut dyn Write,
 ) -> Result<Response> {
+    let cancel = register_cancel(req, &tcp);
     // Resume a warm session, or handshake a fresh engine. Only a fresh
     // handshake has an `appconnect` to time and a post-handshake trust policy
     // (public-key pinning + caller verify callback + SAN-required hostname
@@ -2931,7 +2950,11 @@ fn run_https_core(
     let method = effective_method(req);
     let exchange = ClientExchange::new_streaming(&method, request_bytes);
     let mut tls = crate::proto::tls::TlsClient::new(engine, exchange);
-    let (head, body, core_timing) = drive_collect(&mut tls, &mut tcp, start, started, trace)?;
+    let (head, body, core_timing) =
+        DeadlineStream::with_deadline(&mut tcp, req.deadline, req.read_timeout, |io| {
+            drive_collect(&mut tls, io, start, started, trace)
+        })?;
+    drop(cancel);
     let params = tls.tls_params();
     // TLS-1 (as in the legacy `read_body`): a body framed by the connection
     // close is only complete if that close was authenticated with
@@ -2993,9 +3016,11 @@ fn connector_connect(req: &Request, trace: &mut dyn Write) -> Result<Box<dyn Net
         "*   Connecting to {}:{} via {:?}",
         req.url.host, req.url.port, req.connector
     );
+    let timeout = crate::net::op_timeout(req.deadline, req.connect_timeout)?;
     let stream = req
         .connector
-        .connect(&req.url.host, req.url.port, req.connect_timeout)?;
+        .connect(&req.url.host, req.url.port, timeout)?;
+    let stream = DeadlineStream::wrap(stream, req.deadline);
     stream.set_read_timeout(req.read_timeout)?;
     stream.set_write_timeout(req.read_timeout)?;
     Ok(stream)
@@ -3696,7 +3721,8 @@ fn tcp_connect_inner(
     };
     let (addrs, namelookup) = resolve_target(&target_host, target_port, req)?;
     let _ = writeln!(trace, "*   Trying {}...", addrs[0]);
-    let stream = crate::net::connect_any(&addrs, req.connect_timeout)?;
+    let timeout = crate::net::op_timeout(req.deadline, req.connect_timeout)?;
+    let stream = crate::net::connect_any(&addrs, timeout)?;
     let peer = stream.peer_addr().unwrap_or(addrs[0]);
     if via_proxy_label {
         let _ = writeln!(
@@ -3715,8 +3741,9 @@ fn tcp_connect_inner(
             peer.port()
         );
     }
-    stream.set_read_timeout(req.read_timeout)?;
-    stream.set_write_timeout(req.read_timeout)?;
+    let idle = crate::net::op_timeout(req.deadline, req.read_timeout)?;
+    stream.set_read_timeout(idle)?;
+    stream.set_write_timeout(idle)?;
     Ok((stream, namelookup))
 }
 

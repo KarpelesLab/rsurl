@@ -3754,7 +3754,7 @@ pub(crate) fn prefers_h1(req: &Request) -> bool {
 /// The public HTTP/2 entry points can also be called without going through
 /// Request's protocol dispatcher. Never dial directly through a custom route.
 fn prepare_h2_route(req: &mut Request) -> Result<()> {
-    req.apply_proxy_resolver()?;
+    req.prepare()?;
     req.select_hop_connector();
     if !req.connector.is_direct() {
         return Err(Error::UnsupportedScheme(
@@ -4325,8 +4325,7 @@ pub fn send_multiplexed(reqs: Vec<Request>, trace: &mut dyn Write) -> Vec<Result
     let prepared: Vec<Result<Request>> = reqs
         .into_iter()
         .map(|mut req| {
-            req.url.set_idn(req.idn)?;
-            req.apply_proxy_resolver()?;
+            req.prepare()?;
             req.select_hop_connector();
             Ok(req)
         })
@@ -4980,7 +4979,9 @@ impl Limits {
     fn of(req: &Request) -> Self {
         Limits {
             idle: req.read_timeout,
-            deadline: req.max_time.map(|d| Instant::now() + d),
+            deadline: req
+                .deadline
+                .or_else(|| req.max_time.and_then(|d| Instant::now().checked_add(d))),
         }
     }
 }
@@ -5003,7 +5004,7 @@ impl Waiter {
 
     /// The stream moved: restart the inactivity timeout.
     fn touch(&mut self) {
-        self.idle_until = self.limits.idle.map(|d| Instant::now() + d);
+        self.idle_until = self.limits.idle.and_then(|d| Instant::now().checked_add(d));
     }
 
     /// Wait to be woken, or fail if a limit has passed. The caller holds the
@@ -5019,9 +5020,7 @@ impl Waiter {
     ) -> std::result::Result<StateGuard<'a>, StreamFail> {
         let now = Instant::now();
         if self.limits.deadline.is_some_and(|t| t <= now) {
-            return Err(StreamFail::local(Error::BadResponse(
-                "operation timed out".into(),
-            )));
+            return Err(StreamFail::local(Error::timeout("operation timed out")));
         }
         if self.idle_until.is_some_and(|t| t <= now) {
             return Err(StreamFail::local(Error::Io(io::Error::new(
@@ -5346,6 +5345,9 @@ fn dial_shared(req: &Request, trace: &mut dyn Write) -> Result<Arc<ConnHandle>> 
     // The reader thread waits on an idle connection for as long as it is
     // pooled; each request applies its own timeouts while it waits.
     read_sock.set_read_timeout(None)?;
+    // The dial may have used the first request's remaining deadline. A
+    // shared writer must not inherit that shortened budget.
+    read_sock.set_write_timeout(req.read_timeout)?;
     let io = TlsIo {
         tls: d.tls.into_concurrent(Box::new(read_sock)),
         sock: shut_sock,
@@ -5402,12 +5404,19 @@ fn acquire_stream(
     let Via { pool, dial } = via;
     let key = &pool_key_for(req);
     let limits = Limits::of(req);
-    let give_up = match (limits.idle.map(|d| Instant::now() + d), limits.deadline) {
+    let give_up = match (
+        limits.idle.and_then(|d| Instant::now().checked_add(d)),
+        limits.deadline,
+    ) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
     // The wait for someone else's dial is this request's connect phase.
-    let dial_wait_until = match (req.connect_timeout.map(|d| Instant::now() + d), give_up) {
+    let dial_wait_until = match (
+        req.connect_timeout
+            .and_then(|d| Instant::now().checked_add(d)),
+        give_up,
+    ) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
@@ -5758,8 +5767,10 @@ fn shared_send_multiplexed(
     let key = pool_key_for(first);
     let limits = Limits::of(first);
     let dial_wait_until = [
-        first.connect_timeout.map(|d| Instant::now() + d),
-        limits.idle.map(|d| Instant::now() + d),
+        first
+            .connect_timeout
+            .and_then(|d| Instant::now().checked_add(d)),
+        limits.idle.and_then(|d| Instant::now().checked_add(d)),
         limits.deadline,
     ]
     .into_iter()
@@ -9902,7 +9913,7 @@ mod tests {
                 .max_time(Duration::from_millis(150))
                 .send()
                 .unwrap_err();
-            assert!(err.to_string().contains("timed out"), "{err}");
+            assert!(err.is_timeout(), "{err}");
 
             let conn = srv.conn(0);
             eventually("both abandoned streams to be reset", || {

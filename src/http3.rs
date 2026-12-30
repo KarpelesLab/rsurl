@@ -531,11 +531,18 @@ pub fn send_to(
 }
 
 fn send_inner(
-    req: Request,
+    mut req: Request,
     sink: Option<&mut dyn Write>,
     on_head: Option<crate::http::HeadObserver<'_>>,
     trace: &mut dyn Write,
 ) -> Result<Response> {
+    req.prepare()?;
+    req.select_hop_connector();
+    if crate::http::active_proxy(&req).is_some() {
+        return Err(Error::UnsupportedScheme(
+            "HTTP/3 through an HTTP proxy is not supported".into(),
+        ));
+    }
     if req.url.scheme != "https" {
         // HTTP/3 only runs over QUIC, which only runs encrypted.
         return Err(Error::UnsupportedScheme(format!(
@@ -558,7 +565,13 @@ fn send_inner(
     let (sock, peer) = open_udp(&req)?;
     let connect = dial_start.elapsed();
     let _ = writeln!(trace, "*   Trying {peer} (UDP)...");
-    handshake(&mut conn, &*sock, peer, req.read_timeout, dial_start)?;
+    handshake(
+        &mut conn,
+        &*sock,
+        peer,
+        crate::net::op_timeout(req.deadline, req.read_timeout)?,
+        dial_start,
+    )?;
     let appconnect = dial_start.elapsed();
     // Post-handshake certificate policy, identical to the TCP TLS path now
     // that purecrypto surfaces the QUIC peer chain (purecrypto#31): a
@@ -620,6 +633,7 @@ fn send_inner(
         sock: &*sock,
         peer,
         start: dial_start,
+        deadline: req.deadline,
         idle_timeout: req
             .read_timeout
             .unwrap_or(MAX_TOTAL_DEADLINE)
@@ -1359,6 +1373,7 @@ struct Wire<'a> {
     peer: std::net::SocketAddr,
     /// Connection start (for `on_timeout`).
     start: Instant,
+    deadline: Option<Instant>,
     /// Give up waiting for credit after this long without any.
     idle_timeout: Duration,
 }
@@ -1389,6 +1404,7 @@ fn write_all_pumped(
                 "http3: peer closed connection while sending the request body".into(),
             ));
         }
+        crate::net::op_timeout(wire.deadline, None)?;
         if last_progress.elapsed() > wire.idle_timeout {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -1546,8 +1562,7 @@ fn read_response(
     trace: &mut dyn Write,
     conn_start: Instant,
 ) -> Result<Response> {
-    let total_deadline = req
-        .read_timeout
+    let total_deadline = crate::net::op_timeout(req.deadline, req.read_timeout)?
         .unwrap_or(MAX_TOTAL_DEADLINE)
         .min(MAX_TOTAL_DEADLINE);
     let start = Instant::now();

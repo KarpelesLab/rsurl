@@ -447,9 +447,8 @@ impl Client {
         if let Some(d) = self.max_time {
             r = r.max_time(d);
         }
-        if let Some(t) = self.connect_timeout {
-            r = r.connect_timeout(t);
-        }
+        // None explicitly disables the Request builder's default timeout.
+        r.connect_timeout = self.connect_timeout;
         Ok(r)
     }
 
@@ -742,6 +741,17 @@ mod tests {
             "a pin mismatch must fail even with -k"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_can_disable_http_timeouts() {
+        let req = Client::new()
+            .connect_timeout(None)
+            .read_timeout(None)
+            .request("GET", "http://example.com/")
+            .unwrap();
+        assert_eq!(req.connect_timeout, None);
+        assert_eq!(req.read_timeout, None);
     }
 
     #[test]

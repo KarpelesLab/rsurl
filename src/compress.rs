@@ -285,7 +285,14 @@ pub(crate) fn stream_decode<R: Read, W: std::io::Write + ?Sized>(
         StreamCodec::Zstd => copy::<Zstd, _, _>(reader, sink, budget),
         StreamCodec::Brotli => copy::<Brotli, _, _>(reader, sink, budget),
     };
-    res.map_err(|e| Error::BadResponse(format!("{codec:?} stream decode failed: {e}")))
+    res.map_err(|e| {
+        let err = Error::Io(e);
+        if err.is_timeout() {
+            err
+        } else {
+            Error::BadResponse(format!("{codec:?} stream decode failed: {err}"))
+        }
+    })
 }
 
 /// Rewrite the headers after [`decode_body`] peeled at least one layer: drop the

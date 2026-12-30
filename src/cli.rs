@@ -3230,6 +3230,7 @@ fn next_retry_delay(attempt: u32, args: &Args) -> std::time::Duration {
 fn transfer_exit_code(e: &rsurl::Error) -> u8 {
     use std::io::ErrorKind;
     match e {
+        e if e.is_timeout() => 28,               // CURLE_OPERATION_TIMEDOUT
         rsurl::Error::InvalidUrl(_) => 3,        // CURLE_URL_MALFORMAT
         rsurl::Error::UnsupportedScheme(_) => 1, // CURLE_UNSUPPORTED_PROTOCOL
         rsurl::Error::UnexpectedEof => 52,       // CURLE_GOT_NOTHING
@@ -3252,9 +3253,7 @@ fn transfer_exit_code(e: &rsurl::Error) -> u8 {
                 return code;
             }
             let m = m.to_ascii_lowercase();
-            if m.contains("timed out") {
-                28 // CURLE_OPERATION_TIMEDOUT
-            } else if m.contains("redirect") {
+            if m.contains("redirect") {
                 47 // CURLE_TOO_MANY_REDIRECTS
             } else {
                 8 // CURLE_WEIRD_SERVER_REPLY
@@ -3266,8 +3265,6 @@ fn transfer_exit_code(e: &rsurl::Error) -> u8 {
                 return code;
             }
             match io.kind() {
-                // A unix socket read timeout surfaces as EAGAIN (`WouldBlock`).
-                ErrorKind::TimedOut | ErrorKind::WouldBlock => 28,
                 ErrorKind::ConnectionRefused
                 | ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted => 7,
@@ -3325,16 +3322,12 @@ fn tls_exit_code(msg: &str) -> Option<u8> {
 /// connection-refused only with `--retry-connrefused`; everything with
 /// `--retry-all-errors`.
 fn should_retry_err(e: &rsurl::Error, args: &Args) -> bool {
-    if args.retry_all_errors {
+    if args.retry_all_errors || e.is_timeout() {
         return true;
     }
     match e {
         rsurl::Error::Io(io) => {
-            let k = io.kind();
-            matches!(
-                k,
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            ) || (args.retry_connrefused && k == std::io::ErrorKind::ConnectionRefused)
+            args.retry_connrefused && io.kind() == std::io::ErrorKind::ConnectionRefused
         }
         rsurl::Error::UnexpectedEof => true,
         _ => false,
@@ -6508,7 +6501,7 @@ mod tests {
             60
         );
         assert_eq!(
-            transfer_exit_code(&rsurl::Error::BadResponse("operation timed out".into())),
+            transfer_exit_code(&rsurl::Error::Io(IoError::from(ErrorKind::WouldBlock))),
             28
         );
         assert_eq!(

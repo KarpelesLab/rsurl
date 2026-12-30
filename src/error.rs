@@ -66,6 +66,19 @@ impl fmt::Display for Error {
 pub(crate) const SSH_HOST_KEY_FAILED: &str = "host key verification failed";
 
 impl Error {
+    /// Whether a connection, I/O operation or transfer exceeded its time limit.
+    ///
+    /// Includes [`io::ErrorKind::WouldBlock`], which blocking sockets on Unix
+    /// report when a read or write timeout expires. HTTP status codes such as
+    /// 408 and 504 are responses from the server and return `false`.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Io(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
+    }
+
+    pub(crate) fn timeout(message: impl Into<String>) -> Self {
+        Self::Io(io::Error::new(io::ErrorKind::TimedOut, message.into()))
+    }
+
     /// `true` when this is an SSH (`sftp://`/`scp://`) host-key verification
     /// failure: the server is not in `known_hosts` (the default policy rejects
     /// unknown hosts, like curl), its key changed or is `@revoked`, or it did
@@ -88,5 +101,26 @@ impl std::error::Error for Error {
 impl From<io::Error> for Error {
     fn from(e: io::Error) -> Self {
         Error::Io(e)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_classification_uses_the_io_kind() {
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            assert!(Error::from(io::Error::from(kind)).is_timeout());
+        }
+        assert!(!Error::from(io::Error::other("timed out")).is_timeout());
+        assert!(!Error::BadResponse("peer timed out".into()).is_timeout());
+        assert!(!Error::Cancelled.is_timeout());
+        assert!(!Error::UnexpectedEof.is_timeout());
+        assert!(!Error::Status {
+            code: 504,
+            reason: "Gateway Timeout".into()
+        }
+        .is_timeout());
     }
 }

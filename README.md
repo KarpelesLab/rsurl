@@ -202,6 +202,13 @@ absolute offsets, and it doesn't know which backing is underneath.
 `rsurl::fetch_to_file` / `rsurl::fetch_to_tmp` are the same two front doors for
 *any* supported scheme (FTP, `file:`, `data:`, …), not just HTTP.
 
+### Timeouts
+
+Use `err.is_timeout()` on an `rsurl::Error` to identify a local connect, I/O
+or transfer timeout. This includes Unix socket timeouts reported as
+`WouldBlock`. A server response with status 408 or 504 is an HTTP response.
+The C API reports `RSURLE_TIMEOUT` and the CLI exits with code 28.
+
 ### Proxies and custom transport
 
 A `Client` carries network config (proxy, timeouts, TLS/IDN) and applies it to

@@ -196,7 +196,7 @@ fn query(sock: &DirectUdp, addr: SocketAddr, req: &[u8], txn: &[u8]) -> Result<R
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                return Err(derr("query timed out"));
+                return Err(Error::timeout("dht: query timed out"));
             }
             Err(e) => return Err(Error::Io(e)),
         }

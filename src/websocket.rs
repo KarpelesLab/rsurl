@@ -1790,8 +1790,8 @@ fn read_handshake_head<S: Read>(stream: &mut S, deadline: Duration) -> Result<Ve
             return Err(Error::BadResponse("handshake response too large".into()));
         }
         if start.elapsed() > deadline {
-            return Err(Error::BadResponse(
-                "handshake response timed out (header read exceeded deadline)".into(),
+            return Err(Error::timeout(
+                "handshake response timed out (header read exceeded deadline)",
             ));
         }
     }
@@ -2732,10 +2732,7 @@ mod tests {
         };
         let err = read_handshake_head(&mut s, Duration::from_millis(20))
             .expect_err("slow drip must hit the deadline");
-        match err {
-            Error::BadResponse(m) => assert!(m.contains("timed out"), "unexpected message: {m}"),
-            other => panic!("wrong error: {other:?}"),
-        }
+        assert!(err.is_timeout(), "{err}");
     }
 
     #[test]

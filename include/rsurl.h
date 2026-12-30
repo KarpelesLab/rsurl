@@ -33,8 +33,8 @@ typedef enum {
     RSURLOPT_CUSTOMREQUEST    = 2,  /* const char* */
     RSURLOPT_HEADER           = 3,  /* const char* "Name: value" (repeat) */
     RSURLOPT_POSTFIELDSSTRING = 4,  /* const char* (UTF-8 body) */
-    RSURLOPT_CONNECTTIMEOUT   = 5,  /* long seconds */
-    RSURLOPT_TIMEOUT          = 6,  /* long seconds */
+    RSURLOPT_CONNECTTIMEOUT   = 5,  /* long: connect timeout in seconds, 0 disables */
+    RSURLOPT_TIMEOUT          = 6,  /* long: read timeout in seconds, 0 disables */
     RSURLOPT_USERAGENT        = 7,  /* const char* */
     RSURLOPT_IDN              = 8,  /* long: 1 (default) convert IDN hosts to
                                        punycode, 0 = off (curl --no-idn) */
@@ -64,7 +64,8 @@ typedef enum {
     RSURLE_NO_RESPONSE     = 4,
     RSURLE_NETWORK         = 5,
     RSURLE_BAD_RESPONSE    = 6,
-    RSURLE_UNSUPPORTED     = 7
+    RSURLE_UNSUPPORTED     = 7,
+    RSURLE_TIMEOUT         = 8
 } rsurl_code_t;
 
 /* --- Lifecycle ---------------------------------------------------------- */

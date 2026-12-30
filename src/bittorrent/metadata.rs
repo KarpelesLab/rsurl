@@ -186,7 +186,9 @@ fn request_piece(peer_ut_id: u8, piece: usize) -> Message {
 fn read_peer_handshake<R: Read>(r: &mut R, deadline: Instant) -> Result<(u8, usize)> {
     loop {
         if Instant::now() >= deadline {
-            return Err(merr("timed out waiting for the extended handshake"));
+            return Err(Error::timeout(
+                "bt metadata: timed out waiting for the extended handshake",
+            ));
         }
         if let Message::Extended { ext_id: 0, payload } = peer::read_message(r)? {
             let v = bencode::parse(&payload)?;
@@ -224,7 +226,9 @@ fn read_piece_data<R: Read>(
 ) -> Result<usize> {
     loop {
         if Instant::now() >= deadline {
-            return Err(merr("timed out waiting for a metadata piece"));
+            return Err(Error::timeout(
+                "bt metadata: timed out waiting for a metadata piece",
+            ));
         }
         if let Message::Extended { ext_id, payload } = peer::read_message(r)? {
             if ext_id != OUR_UT_METADATA_ID {

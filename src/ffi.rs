@@ -113,6 +113,7 @@ pub enum RsurlCode {
     Network = 5,
     BadResponse = 6,
     Unsupported = 7,
+    Timeout = 8,
 }
 
 struct Handle {
@@ -346,7 +347,7 @@ pub unsafe extern "C" fn rsurl_easy_setopt_long(
         let Some(opt) = opt_from_int(option) else {
             return RsurlCode::UnknownOption;
         };
-        let secs = if value <= 0 { None } else { Some(value as u64) };
+        let secs = Some(value.max(0) as u64);
         match opt {
             RsurlOpt::ConnectTimeout => h.connect_timeout_secs = secs,
             RsurlOpt::Timeout => h.timeout_secs = secs,
@@ -403,6 +404,9 @@ pub unsafe extern "C" fn rsurl_easy_perform(handle: *mut RSURL) -> RsurlCode {
         let Some(h) = (unsafe { handle_mut(handle) }) else {
             return RsurlCode::InvalidHandle;
         };
+        // A failed attempt must not expose the previous response.
+        h.last_response = None;
+        h.header_buf.clear();
         let Some(url) = h.url.as_deref() else {
             return RsurlCode::InvalidArg;
         };
@@ -416,6 +420,14 @@ pub unsafe extern "C" fn rsurl_easy_perform(handle: *mut RSURL) -> RsurlCode {
             Err(crate::Error::UnsupportedScheme(_)) => return RsurlCode::Unsupported,
             Err(_) => return RsurlCode::InvalidArg,
         };
+        // Unset options keep Request's defaults. An explicit zero disables
+        // the timeout as documented in rsurl.h.
+        if let Some(secs) = h.connect_timeout_secs {
+            req.connect_timeout = (secs != 0).then(|| std::time::Duration::from_secs(secs));
+        }
+        if let Some(secs) = h.timeout_secs {
+            req = req.read_timeout((secs != 0).then(|| std::time::Duration::from_secs(secs)));
+        }
         req = req
             .idn(h.idn)
             .verify_tls(h.verify_peer)
@@ -489,6 +501,7 @@ pub unsafe extern "C" fn rsurl_easy_perform(handle: *mut RSURL) -> RsurlCode {
                 RsurlCode::Ok
             }
             Err(crate::Error::UnsupportedScheme(_)) => RsurlCode::Unsupported,
+            Err(e) if e.is_timeout() => RsurlCode::Timeout,
             // A cancelled transfer maps to the network class (the connection was
             // torn down). The C ABI has no dedicated cancel code in this build.
             Err(crate::Error::Io(_))
@@ -636,6 +649,7 @@ pub extern "C" fn rsurl_strerror(code: c_int) -> *const c_char {
             5 => b"network error\0",
             6 => b"bad response\0",
             7 => b"unsupported scheme or feature\0",
+            8 => b"operation timed out\0",
             _ => b"unknown error\0",
         };
         s.as_ptr() as *const c_char
@@ -688,6 +702,37 @@ mod tests {
             );
         });
         port
+    }
+
+    #[test]
+    fn read_timeout_returns_a_distinct_code() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = CString::new(format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let _ = sock.read_to_end(&mut Vec::new());
+        });
+        let h = rsurl_easy_init();
+        // SAFETY: h is a live, exclusively owned handle and url is NUL terminated.
+        unsafe {
+            assert!(matches!(
+                rsurl_easy_setopt_str(h, RsurlOpt::Url as c_int, url.as_ptr()),
+                RsurlCode::Ok
+            ));
+            assert!(matches!(
+                rsurl_easy_setopt_long(h, RsurlOpt::Timeout as c_int, 1),
+                RsurlCode::Ok
+            ));
+            assert!(matches!(rsurl_easy_perform(h), RsurlCode::Timeout));
+            assert_eq!(
+                CStr::from_ptr(rsurl_strerror(RsurlCode::Timeout as c_int)),
+                c"operation timed out"
+            );
+            rsurl_easy_cleanup(h);
+        }
+        server.join().unwrap();
     }
 
     /// An explicit `User-Agent`/`Referer` header line replaces the value from

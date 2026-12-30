@@ -323,7 +323,7 @@ fn udp_round_trip(sock: &DirectUdp, addr: SocketAddr, req: &[u8], txn: u32) -> R
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
                 {
-                    last_err = terr("UDP tracker timed out");
+                    last_err = Error::timeout("tracker: UDP tracker timed out");
                     break;
                 }
                 Err(e) => return Err(Error::Io(e)),

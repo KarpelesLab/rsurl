@@ -969,6 +969,70 @@ fn multiplexed_fallback_uses_each_route_once_and_preserves_order() {
     assert_eq!(origin.accept_count.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn read_and_operation_timeouts_are_identifiable() {
+    let stalled = TestServer::start(|_| {
+        std::thread::sleep(Duration::from_secs(2));
+        SResp::ok("too late")
+    });
+    let req = || Request::get(&stalled.url("/")).unwrap();
+    let short = Duration::from_millis(100);
+    let err = req().read_timeout(Some(short)).send().unwrap_err();
+    assert!(err.is_timeout(), "{err:?}");
+    let err = req().read_timeout(None).max_time(short).send().unwrap_err();
+    assert!(err.is_timeout(), "{err:?}");
+    let err = req()
+        .max_time(Duration::ZERO)
+        .send_download(&mut Vec::new(), None, &mut std::io::sink())
+        .unwrap_err();
+    assert!(err.is_timeout(), "{err:?}");
+    let err = req().max_time(Duration::ZERO).send_reader().err().unwrap();
+    assert!(err.is_timeout(), "{err:?}");
+}
+
+#[test]
+fn proxy_reader_deadline_bounds_a_trickling_body_on_a_reused_socket() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        drop(listener);
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for len in [0, 50] {
+            let mut request = BufReader::new(&sock);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(request.read_line(&mut head).unwrap(), 0);
+            }
+            assert!(head.starts_with("GET http://origin.invalid/"));
+            write!(sock, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").unwrap();
+        }
+        for _ in 0..50 {
+            if sock.write_all(b"x").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let req = Request::get("http://origin.invalid/")
+        .unwrap()
+        .proxy(&proxy)
+        .unwrap();
+    req.clone().send().unwrap();
+    let mut reader = req
+        .read_timeout(None)
+        .max_time(Duration::from_millis(500))
+        .send_reader()
+        .unwrap();
+    let mut bytes = Vec::new();
+    let err = reader.read_to_end(&mut bytes).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert!(!bytes.is_empty() && bytes.len() < 50);
+    drop(reader);
+    worker.join().unwrap();
+}
+
 /// #12: a `ProxyResolver` returning `Direct` leaves the request on a direct dial.
 #[test]
 fn proxy_resolver_direct_connects_normally() {

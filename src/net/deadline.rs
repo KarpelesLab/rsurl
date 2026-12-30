@@ -1,5 +1,5 @@
 //! Whole-transfer deadline (curl `-m`/`--max-time`) for the blocking
-//! non-HTTP protocol backends.
+//! protocol backends.
 //!
 //! A per-read idle timeout alone cannot bound a transfer: a peer trickling one
 //! byte per idle period keeps every read "live" forever. [`DeadlineStream`]
@@ -13,6 +13,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
+use std::ops::DerefMut;
 use std::time::{Duration, Instant};
 
 use super::stream::NetStream;
@@ -70,8 +71,8 @@ pub(crate) fn op_timeout(
 /// A [`NetStream`] bounded by an absolute deadline. The idle timeouts set on it
 /// via [`NetStream::set_read_timeout`]/[`NetStream::set_write_timeout`] are
 /// remembered and combined with the time left before each operation.
-pub(crate) struct DeadlineStream {
-    inner: Box<dyn NetStream>,
+pub(crate) struct DeadlineStream<S = Box<dyn NetStream>> {
+    inner: S,
     deadline: Instant,
     read_idle: Cell<Option<Duration>>,
     write_idle: Cell<Option<Duration>>,
@@ -92,6 +93,27 @@ impl DeadlineStream {
         }
     }
 
+    /// Apply a deadline to a borrowed connection for one operation. The
+    /// caller keeps ownership of the socket so it can return to the pool.
+    pub(crate) fn with_deadline<T>(
+        inner: &mut dyn NetStream,
+        deadline: Option<Instant>,
+        idle: Option<Duration>,
+        op: impl FnOnce(&mut dyn NetStream) -> T,
+    ) -> T {
+        match deadline {
+            None => op(inner),
+            Some(deadline) => op(&mut DeadlineStream {
+                inner,
+                deadline,
+                read_idle: Cell::new(idle),
+                write_idle: Cell::new(idle),
+            }),
+        }
+    }
+}
+
+impl<S> DeadlineStream<S> {
     /// The timeout to program for one operation, and whether it is the
     /// deadline (rather than the idle timeout) that bounds it.
     fn budget(&self, idle: Option<Duration>) -> io::Result<(Duration, bool)> {
@@ -116,7 +138,10 @@ impl DeadlineStream {
     }
 }
 
-impl Read for DeadlineStream {
+impl<S: DerefMut + Send> Read for DeadlineStream<S>
+where
+    S::Target: NetStream,
+{
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let (t, by_deadline) = self.budget(self.read_idle.get())?;
         self.inner.set_read_timeout(Some(t))?;
@@ -126,7 +151,10 @@ impl Read for DeadlineStream {
     }
 }
 
-impl Write for DeadlineStream {
+impl<S: DerefMut + Send> Write for DeadlineStream<S>
+where
+    S::Target: NetStream,
+{
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let (t, by_deadline) = self.budget(self.write_idle.get())?;
         self.inner.set_write_timeout(Some(t))?;
@@ -139,7 +167,10 @@ impl Write for DeadlineStream {
     }
 }
 
-impl NetStream for DeadlineStream {
+impl<S: DerefMut + Send> NetStream for DeadlineStream<S>
+where
+    S::Target: NetStream,
+{
     fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
         // Validate against the real socket (e.g. a zero duration is rejected),
         // then remember it as the idle bound for later reads.

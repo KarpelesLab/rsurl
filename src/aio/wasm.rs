@@ -24,6 +24,15 @@ use crate::error::{Error, Result};
 
 /// Turn a JS exception / rejection value into an [`Error`].
 fn js_err(v: JsValue) -> Error {
+    // AbortSignal.timeout() rejects Fetch with a TimeoutError DOMException.
+    if js_sys::Reflect::get(&v, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|name| name.as_string())
+        .as_deref()
+        == Some("TimeoutError")
+    {
+        return Error::timeout("wasm: request timed out");
+    }
     let msg = v
         .as_string()
         .or_else(|| {
