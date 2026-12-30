@@ -207,7 +207,8 @@ absolute offsets, and it doesn't know which backing is underneath.
 Use `err.is_timeout()` on an `rsurl::Error` to identify a local connect, I/O
 or transfer timeout. This includes Unix socket timeouts reported as
 `WouldBlock`. A server response with status 408 or 504 is an HTTP response.
-The C API reports `RSURLE_TIMEOUT` and the CLI exits with code 28.
+In C, call `rsurl_easy_timed_out(handle)` after `RSURLE_NETWORK` to check
+for a timeout. The CLI exits with code 28 on timeout.
 
 ### Proxies and custom transport
 

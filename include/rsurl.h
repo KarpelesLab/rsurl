@@ -64,8 +64,7 @@ typedef enum {
     RSURLE_NO_RESPONSE     = 4,
     RSURLE_NETWORK         = 5,
     RSURLE_BAD_RESPONSE    = 6,
-    RSURLE_UNSUPPORTED     = 7,
-    RSURLE_TIMEOUT         = 8
+    RSURLE_UNSUPPORTED     = 7
 } rsurl_code_t;
 
 /* --- Lifecycle ---------------------------------------------------------- */
@@ -107,6 +106,10 @@ rsurl_code_t rsurl_easy_response_body(const RSURL *handle,
 
 /* Return the HTTP status code (e.g. 200), or 0 if no response is available. */
 long rsurl_easy_response_status(const RSURL *handle);
+
+/* Return 1 if the last rsurl_easy_perform returned RSURLE_NETWORK due to a
+ * timeout, otherwise 0. NULL, new and reset handles return 0. */
+int rsurl_easy_timed_out(const RSURL *handle);
 
 /* Return the number of response headers available. */
 size_t rsurl_easy_response_header_count(const RSURL *handle);

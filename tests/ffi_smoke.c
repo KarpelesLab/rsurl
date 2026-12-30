@@ -46,6 +46,7 @@ int main(void) {
     CHECK(rsurl_easy_reset(NULL) == RSURLE_INVALID_HANDLE);
     CHECK(rsurl_easy_setopt_long(NULL, RSURLOPT_TIMEOUT, 10) == RSURLE_INVALID_HANDLE);
     CHECK(rsurl_easy_response_status(NULL) == 0);
+    CHECK(rsurl_easy_timed_out(NULL) == 0);
     CHECK(rsurl_easy_response_header_count(NULL) == 0);
     CHECK(rsurl_easy_response_header(NULL, 0) == NULL);
 
@@ -54,6 +55,7 @@ int main(void) {
 
     RSURL *h = rsurl_easy_init();
     CHECK(h != NULL);
+    CHECK(rsurl_easy_timed_out(h) == 0);
 
     /* Options round-trip. */
     CHECK(rsurl_easy_setopt_str(h, RSURLOPT_URL, "http://example.com")
@@ -92,6 +94,7 @@ int main(void) {
 
     /* reset() clears options and leaves the handle valid. */
     CHECK(rsurl_easy_reset(h) == RSURLE_OK);
+    CHECK(rsurl_easy_timed_out(h) == 0);
     CHECK(rsurl_easy_response_status(h) == 0);
 
     /* Unsupported scheme surfaces as RSURLE_UNSUPPORTED on perform. */

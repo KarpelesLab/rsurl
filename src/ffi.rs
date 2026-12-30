@@ -113,7 +113,6 @@ pub enum RsurlCode {
     Network = 5,
     BadResponse = 6,
     Unsupported = 7,
-    Timeout = 8,
 }
 
 struct Handle {
@@ -139,6 +138,7 @@ struct Handle {
     bearer: Option<String>,
     accept_encoding: Option<String>,
     last_response: Option<Response>,
+    last_timed_out: bool,
     /// Stable storage so C callers can read header values as NUL-terminated
     /// strings without us having to allocate per-call.
     header_buf: Vec<Vec<u8>>,
@@ -167,6 +167,7 @@ impl Handle {
             bearer: None,
             accept_encoding: None,
             last_response: None,
+            last_timed_out: false,
             header_buf: Vec::new(),
         }
     }
@@ -406,6 +407,7 @@ pub unsafe extern "C" fn rsurl_easy_perform(handle: *mut RSURL) -> RsurlCode {
         };
         // A failed attempt must not expose the previous response.
         h.last_response = None;
+        h.last_timed_out = false;
         h.header_buf.clear();
         let Some(url) = h.url.as_deref() else {
             return RsurlCode::InvalidArg;
@@ -501,7 +503,10 @@ pub unsafe extern "C" fn rsurl_easy_perform(handle: *mut RSURL) -> RsurlCode {
                 RsurlCode::Ok
             }
             Err(crate::Error::UnsupportedScheme(_)) => RsurlCode::Unsupported,
-            Err(e) if e.is_timeout() => RsurlCode::Timeout,
+            Err(e) if e.is_timeout() => {
+                h.last_timed_out = true;
+                RsurlCode::Network
+            }
             // A cancelled transfer maps to the network class (the connection was
             // torn down). The C ABI has no dedicated cancel code in this build.
             Err(crate::Error::Io(_))
@@ -586,6 +591,22 @@ pub unsafe extern "C" fn rsurl_easy_response_status(handle: *const RSURL) -> c_l
     })
 }
 
+/// Return 1 if the last [`rsurl_easy_perform`] timed out, otherwise 0.
+/// A NULL, new or reset handle returns 0.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a pointer returned by [`rsurl_easy_init`] and not
+/// yet freed by [`rsurl_easy_cleanup`], and must not be in use concurrently on
+/// another thread.
+#[no_mangle]
+pub unsafe extern "C" fn rsurl_easy_timed_out(handle: *const RSURL) -> c_int {
+    ffi_guard(0, || {
+        // SAFETY: `handle` validity is this function's documented contract.
+        c_int::from(unsafe { handle_ref(handle) }.is_some_and(|h| h.last_timed_out))
+    })
+}
+
 /// Borrow a pointer to a NUL-terminated `"Name: value"` header line by index.
 /// Returns NULL if `index` is out of range or no response is available.
 ///
@@ -649,7 +670,6 @@ pub extern "C" fn rsurl_strerror(code: c_int) -> *const c_char {
             5 => b"network error\0",
             6 => b"bad response\0",
             7 => b"unsupported scheme or feature\0",
-            8 => b"operation timed out\0",
             _ => b"unknown error\0",
         };
         s.as_ptr() as *const c_char
@@ -705,7 +725,7 @@ mod tests {
     }
 
     #[test]
-    fn read_timeout_returns_a_distinct_code() {
+    fn read_timeout_is_identifiable_until_the_next_perform() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = CString::new(format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let server = std::thread::spawn(move || {
@@ -725,11 +745,18 @@ mod tests {
                 rsurl_easy_setopt_long(h, RsurlOpt::Timeout as c_int, 1),
                 RsurlCode::Ok
             ));
-            assert!(matches!(rsurl_easy_perform(h), RsurlCode::Timeout));
-            assert_eq!(
-                CStr::from_ptr(rsurl_strerror(RsurlCode::Timeout as c_int)),
-                c"operation timed out"
-            );
+            assert_eq!(rsurl_easy_timed_out(h), 0);
+            assert!(matches!(rsurl_easy_perform(h), RsurlCode::Network));
+            assert_eq!(rsurl_easy_timed_out(h), 1);
+
+            assert!(matches!(
+                rsurl_easy_setopt_str(h, RsurlOpt::Url as c_int, ptr::null()),
+                RsurlCode::Ok
+            ));
+            assert!(matches!(rsurl_easy_perform(h), RsurlCode::InvalidArg));
+            assert_eq!(rsurl_easy_timed_out(h), 0);
+            assert!(matches!(rsurl_easy_reset(h), RsurlCode::Ok));
+            assert_eq!(rsurl_easy_timed_out(h), 0);
             rsurl_easy_cleanup(h);
         }
         server.join().unwrap();
