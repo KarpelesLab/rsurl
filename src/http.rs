@@ -2825,9 +2825,8 @@ fn run_plain_core(
 /// verify callback + SAN check) is applied by [`verify_core_peer_certificates`],
 /// and `TlsInfo` is taken from the negotiated parameters.
 ///
-/// This is the live direct `https://` HTTP/1.1 path as of cutover P3
-/// ([`send_https`] routes here); a proxied `CONNECT` tunnel still uses the legacy
-/// [`send_https_fresh`]. A fresh connection is handshaken — and its peer checked
+/// [`send_https`] uses this path for direct HTTPS and HTTP proxy tunnels.
+/// A fresh connection is handshaken — and its peer checked
 /// against the trust policy — by [`core_tls_handshake`] before the request is
 /// written; `appconnect` and `starttransfer` are captured for timing parity.
 ///

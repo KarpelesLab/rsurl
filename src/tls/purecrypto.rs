@@ -727,6 +727,12 @@ struct PcEngine {
 }
 
 impl TlsStream<Box<dyn crate::net::NetStream>> {
+    /// Swap out a temporary transport wrapper after the handshake. The new
+    /// handle must refer to the same socket and have no buffered data.
+    pub(crate) fn replace_transport(&mut self, socket: Box<dyn crate::net::NetStream>) {
+        self.sock = socket;
+    }
+
     /// Convert a handshaken blocking stream into a [`TlsConn`]. `read_sock` is a
     /// clone of the same fd (e.g. via `try_clone_box`) used for inbound bytes;
     /// the original socket becomes the write side. Any wire/plaintext buffered

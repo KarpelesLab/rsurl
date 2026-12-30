@@ -991,6 +991,55 @@ fn read_and_operation_timeouts_are_identifiable() {
 }
 
 #[test]
+fn https_deadline_covers_a_trickling_connect_reply_and_tls_handshake() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    for tls in [false, true] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = BufReader::new(&sock);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert_ne!(request.read_line(&mut head).unwrap(), 0);
+            }
+            assert!(head.starts_with("CONNECT origin.invalid:443 "));
+            let reply: &[u8] = if tls {
+                sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                // Consume the ClientHello and trickle an incomplete TLS record.
+                let mut hello = [0; 5];
+                sock.read_exact(&mut hello).unwrap();
+                sock.read_exact(&mut vec![
+                    0;
+                    u16::from_be_bytes([hello[3], hello[4]]) as usize
+                ])
+                .unwrap();
+                b"\x16\x03\x03\x01\x00incomplete handshake"
+            } else {
+                b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"
+            };
+            for byte in reply {
+                if sock.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let err = Request::get("https://origin.invalid/")
+            .unwrap()
+            .proxy(&proxy)
+            .unwrap()
+            .read_timeout(None)
+            .max_time(Duration::from_millis(500))
+            .send()
+            .unwrap_err();
+        worker.join().unwrap();
+        assert!(err.is_timeout(), "tls={tls}: {err:?}");
+    }
+}
+
+#[test]
 fn proxy_reader_deadline_bounds_a_trickling_body_on_a_reused_socket() {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

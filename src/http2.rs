@@ -8,8 +8,8 @@
 //! Scope of this implementation:
 //!
 //! - Multiplexed streams within one connection (RFC 9113 §5.1). A
-//!   process-wide pool keyed on `(scheme, host, port)` holds one shared
-//!   connection per origin (more only when the peer's
+//!   process-wide pool holds one shared connection per origin, proxy route
+//!   and partition (more only when the peer's
 //!   `SETTINGS_MAX_CONCURRENT_STREAMS` is reached), so a request to an origin
 //!   already connected to skips the TCP + TLS + h2-preface handshake and
 //!   simply opens the next odd stream id (1, 3, 5, …). Requests from different
@@ -3678,16 +3678,22 @@ fn dial_h2_tls(req: &Request, trace: &mut dyn Write) -> Result<DialedTls> {
     let start = std::time::Instant::now();
     let (tcp, cancel_guard, namelookup) = crate::http::tcp_connect_cancellable(req, trace)?;
     let connect = start.elapsed();
+    let spare = tcp.try_clone().ok();
+    // CONNECT and the TLS handshake can each need many socket reads. Bound
+    // every one by the remaining transfer time, even on a trickling peer.
+    let mut socket = crate::net::DeadlineStream::wrap(Box::new(tcp), req.deadline);
+    if req.deadline.is_some() {
+        socket.set_read_timeout(req.read_timeout)?;
+        socket.set_write_timeout(req.read_timeout)?;
+    }
     // HTTPS-over-proxy: CONNECT to establish a transparent tunnel before
     // the TLS handshake. h2c (cleartext HTTP/2) over a proxy is rejected
     // higher up in `send()`, so by here we know scheme == "https".
     if let Some(p) = crate::http::active_proxy(req) {
-        crate::http::connect_tunnel(&tcp, &req.url, p, trace)?;
+        crate::http::connect_tunnel(&mut socket, &req.url, p, trace)?;
     }
-    let spare = tcp.try_clone().ok();
     let opts = crate::http::tls_opts_from(req, &[b"h2"])?;
-    let boxed: Box<dyn NetStream> = Box::new(tcp);
-    let tls = crate::tls::connect_over_tls(boxed, &req.url.host, opts)?;
+    let tls = crate::tls::connect_over_tls(socket, &req.url.host, opts)?;
     let appconnect = start.elapsed();
     crate::http::write_tls_info(&tls, trace);
     if tls.alpn_selected().is_none_or(|p| p != b"h2") {
@@ -3767,7 +3773,7 @@ fn prepare_h2_route(req: &mut Request) -> Result<()> {
 /// Send a single request/response over HTTP/2.
 ///
 /// A pool-eligible request (see `pool_eligible`) goes on a shared pooled
-/// connection for its `(scheme, host, port)`: it opens the next stream on a
+/// connection for its origin, proxy route and partition: it opens a stream on a
 /// connection that may be carrying other requests at that moment, and the
 /// connection stays in the pool afterwards. With none pooled, one is dialed
 /// and pooled. A request that fails on a reused connection before the server
@@ -5334,13 +5340,19 @@ fn dial_shared(req: &Request, trace: &mut dyn Write) -> Result<Arc<ConnHandle>> 
     if let Some(conn) = test_h2c::dial(req) {
         return conn;
     }
-    let d = dial_h2_tls(req, trace)?;
+    let mut d = dial_h2_tls(req, trace)?;
     let no_clone = || {
         Error::Io(io::Error::other(
             "http2: cannot duplicate the socket handle",
         ))
     };
     let read_sock = d.spare.ok_or_else(no_clone)?;
+    // The first request's deadline belongs to the dial and its own stream.
+    // Replace the deadline wrapper with a bare handle to the same socket
+    // before the TLS writer starts serving other streams.
+    if req.deadline.is_some() {
+        d.tls.replace_transport(Box::new(read_sock.try_clone()?));
+    }
     let shut_sock = read_sock.try_clone().map_err(|_| no_clone())?;
     // The reader thread waits on an idle connection for as long as it is
     // pooled; each request applies its own timeouts while it waits.
@@ -10837,6 +10849,60 @@ mod tests {
             assert_eq!(sink, pattern(2, 3000));
             let _ = std::fs::remove_file(&ca);
             assert_eq!(accepted.load(Ordering::SeqCst), 4);
+        }
+
+        #[test]
+        fn multiplexed_tunnel_outlives_the_dialing_requests_deadline() {
+            use crate::tls::test_server::TestServer;
+            use crate::tls::ProtocolVersion::{TLSv1_2, TLSv1_3};
+            use std::io::{BufRead, BufReader};
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                drop(listener); // A second CONNECT cannot succeed.
+                sock.set_read_timeout(Some(T)).unwrap();
+                let mut request = BufReader::new(&sock);
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(request.read_line(&mut head).unwrap(), 0);
+                }
+                assert!(head.starts_with("CONNECT localhost:443 HTTP/1.1\r\n"));
+                sock.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                let tls = TestServer::with_alpn(TLSv1_2, TLSv1_3, &[b"h2"]);
+                let mut conn = tls.accept(sock).unwrap();
+                let _ = serve_tls_conn(&mut conn);
+            });
+
+            // Use an isolated pool so these connections can trust the test CA.
+            let ca = crate::tls::test_server::ca_file();
+            let pool = SharedPool::new();
+            let via = Via {
+                pool: &pool,
+                dial: &dial_shared,
+            };
+            let get = |path| tls_req("GET", 443, path, &ca).proxy(&proxy).unwrap();
+            let mut first = get("/body/1/10").max_time(Duration::from_secs(2));
+            first.prepare().unwrap();
+            let resp = shared_send(via, &first, &mut io::sink()).unwrap();
+            assert_eq!(resp.body, pattern(1, 10));
+            std::thread::sleep(
+                first
+                    .deadline
+                    .unwrap()
+                    .saturating_duration_since(Instant::now()),
+            );
+            let batch = shared_send_multiplexed(
+                via,
+                vec![get("/body/2/10"), get("/body/3/10")],
+                &mut io::sink(),
+            );
+            assert_eq!(batch[0].as_ref().unwrap().body, pattern(2, 10));
+            assert_eq!(batch[1].as_ref().unwrap().body, pattern(3, 10));
+            drop(pool);
+            server.join().unwrap();
+            let _ = std::fs::remove_file(&ca);
         }
 
         /// Concurrent requests of every kind over ONE pooled TLS connection:
