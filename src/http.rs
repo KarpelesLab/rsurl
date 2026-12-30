@@ -416,16 +416,15 @@ impl Request {
         self
     }
 
-    /// Apply the proxy resolver (if any) for the current URL, unless an explicit
-    /// proxy or non-direct connector is already configured. Idempotent: once a
-    /// proxy/connector is installed, a re-call is a no-op.
-    fn apply_proxy_resolver(&mut self) -> Result<()> {
-        if self.proxy.is_some() || !self.connector.is_direct() {
-            return Ok(());
-        }
-        let Some(resolver) = self.proxy_resolver.clone() else {
+    /// Consume the policy even on a direct decision. A fallback must use the
+    /// same route, and the pool needs only the resolved transport.
+    pub(crate) fn apply_proxy_resolver(&mut self) -> Result<()> {
+        let Some(resolver) = self.proxy_resolver.take() else {
             return Ok(());
         };
+        if self.proxy.is_some() || self.proxy_spec.is_some() || !self.connector.is_direct() {
+            return Ok(());
+        }
         if let crate::net::ProxyChoice::Proxy(spec) = resolver.resolve(&self.url) {
             // Reuse the same spec-application logic as the `proxy()` builder.
             self.set_proxy_spec(crate::net::connector::ProxySpec::parse(&spec)?);
@@ -1202,6 +1201,7 @@ impl Request {
         mut on_head: Option<HeadObserver>,
     ) -> Result<Response> {
         self.cancel_check()?;
+        self.url.set_idn(self.idn)?;
         self.apply_proxy_resolver()?;
         let direct = self.connector.is_direct() && self.proxy.is_none();
         // HTTP/1.1 streaming (plaintext, or `--http1.1`) — follows redirects and
@@ -3432,18 +3432,7 @@ pub fn send_multiplexed(reqs: Vec<Request>) -> Vec<Result<Response>> {
 /// As [`send_multiplexed`], but writes the protocol trace (the `-v` `* > <`
 /// lines, interleaved per stream) to `trace`. Pass `&mut std::io::sink()` for
 /// no trace — or just call [`send_multiplexed`].
-pub fn send_multiplexed_traced(
-    mut reqs: Vec<Request>,
-    trace: &mut dyn Write,
-) -> Vec<Result<Response>> {
-    // This path has no redirect loop, so normalise each request's host to
-    // ASCII/punycode (IDN) here, before dispatch. Best-effort: an undecodable
-    // internationalised host is left raw and surfaces as a per-request
-    // connect error rather than failing the whole batch.
-    for req in &mut reqs {
-        let _ = req.url.set_idn(req.idn);
-        req.apply_aws_sigv4();
-    }
+pub fn send_multiplexed_traced(reqs: Vec<Request>, trace: &mut dyn Write) -> Vec<Result<Response>> {
     // Apply the priority hint as issuance order: stable-sort indices by
     // priority (High first), issue in that order, then restore the caller's
     // input order in the returned results.

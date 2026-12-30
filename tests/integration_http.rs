@@ -924,6 +924,54 @@ fn partition_key_isolates_pool() {
     );
 }
 
+#[test]
+fn multiplexed_fallback_uses_each_route_once_and_preserves_order() {
+    use rsurl::net::{ProxyChoice, ProxyResolver};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[derive(Debug)]
+    struct Policy(String, AtomicUsize);
+    impl ProxyResolver for Policy {
+        fn resolve(&self, url: &rsurl::Url) -> ProxyChoice {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            match url.path.as_str() {
+                "/direct" => ProxyChoice::Direct,
+                "/bad" => ProxyChoice::Proxy("invalid://proxy".into()),
+                _ => ProxyChoice::Proxy(self.0.clone()),
+            }
+        }
+    }
+    let origin = TestServer::start(|r| SResp::ok(r.path));
+    let proxy = TestServer::start(|r| SResp::ok(r.path));
+    let policy = Arc::new(Policy(proxy.url("/"), AtomicUsize::new(0)));
+    let get = |path| {
+        Request::get(&origin.url(path))
+            .unwrap()
+            .proxy_resolver(policy.clone())
+    };
+    let results = rsurl::send_multiplexed(vec![
+        get("/via").priority(rsurl::Priority::Low),
+        get("/bad"),
+        get("/direct"),
+        get("/explicit").proxy(&proxy.url("/")).unwrap(),
+    ]);
+    assert_eq!(
+        results[0].as_ref().unwrap().body,
+        origin.url("/via").as_bytes()
+    );
+    assert!(results[1].is_err());
+    assert_eq!(results[2].as_ref().unwrap().body, b"/direct");
+    assert_eq!(
+        results[3].as_ref().unwrap().body,
+        origin.url("/explicit").as_bytes()
+    );
+    assert_eq!(policy.1.load(Ordering::SeqCst), 3);
+    assert_eq!(origin.accept_count.load(Ordering::SeqCst), 1);
+}
+
 /// #12: a `ProxyResolver` returning `Direct` leaves the request on a direct dial.
 #[test]
 fn proxy_resolver_direct_connects_normally() {

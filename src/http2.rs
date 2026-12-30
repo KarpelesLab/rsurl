@@ -3777,6 +3777,19 @@ fn pool_eligible(req: &Request) -> bool {
         && req.resolve.is_empty()
 }
 
+/// The public HTTP/2 entry points can also be called without going through
+/// Request's protocol dispatcher. Never dial directly through a custom route.
+fn prepare_h2_route(req: &mut Request) -> Result<()> {
+    req.apply_proxy_resolver()?;
+    req.select_hop_connector();
+    if !req.connector.is_direct() {
+        return Err(Error::UnsupportedScheme(
+            "HTTP/2 over a custom connector or SOCKS/HTTPS proxy is not supported".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Send a single request/response over HTTP/2.
 ///
 /// A pool-eligible request (see `pool_eligible`) goes on a shared pooled
@@ -3789,7 +3802,8 @@ fn pool_eligible(req: &Request) -> bool {
 ///
 /// Any other request dials a connection of its own, which is closed when the
 /// response is complete.
-pub fn send(req: Request, trace: &mut dyn Write) -> Result<Response> {
+pub fn send(mut req: Request, trace: &mut dyn Write) -> Result<Response> {
+    prepare_h2_route(&mut req)?;
     if req.url.scheme != "https" {
         // h2c (cleartext HTTP/2 with upgrade) is out of scope for v1.
         return Err(Error::UnsupportedScheme(format!(
@@ -3993,11 +4007,12 @@ fn run_one_request_to<S: Read + Write>(
 /// window is reopened only as `sink` accepts them, so a slow sink holds back
 /// this stream and no other.
 pub fn send_to(
-    req: Request,
+    mut req: Request,
     sink: &mut dyn Write,
     on_head: Option<crate::http::HeadObserver<'_>>,
     trace: &mut dyn Write,
 ) -> Result<Response> {
+    prepare_h2_route(&mut req)?;
     if req.url.scheme != "https" {
         return Err(Error::UnsupportedScheme(format!(
             "http/2 over {} not supported",
@@ -4308,17 +4323,12 @@ fn clone_error(e: &Error) -> Error {
 /// than panicking:
 ///
 /// - An empty `reqs` returns an empty `Vec`.
-/// - A non-`https` request, or any request whose origin differs from the
-///   first, makes the batch fall back to issuing **every** request
-///   sequentially via [`send`]. The results are still correct and in order;
-///   you just don't get multiplexing.
-/// - If the common origin is not pool-eligible (i.e. `-k` /
-///   `--insecure` or a custom `--cacert`), we likewise fall back to
-///   sequential [`send`] — the same TLS-posture isolation rule the pool
-///   enforces (a verify-off session must never be reused for a verify-on
-///   caller).
-/// - If the server doesn't negotiate ALPN `h2` on the shared connection, we
-///   fall back to sequential [`send`] (which itself does the h2→h1.1 dance).
+/// - Each request resolves its proxy once. A malformed route fails that
+///   request only.
+/// - Different origins, routes or partitions, non-HTTPS URLs, incompatible
+///   protocol preferences or TLS settings, and failure to negotiate h2 use
+///   sequential dispatch with each request's own proxy and protocol settings.
+///   As on the multiplexed path, redirects are not followed.
 ///
 /// On the happy path: one TCP+TLS handshake (none, if a connection to the
 /// origin is already pooled), N concurrent streams, interleaved frame I/O,
@@ -4333,26 +4343,56 @@ pub fn send_multiplexed(reqs: Vec<Request>, trace: &mut dyn Write) -> Vec<Result
         return Vec::new();
     }
 
-    // Determine the common origin and whether the batch is multiplex-eligible.
-    let first = &reqs[0];
-    let same_origin_https = first.url.scheme == "https"
-        && reqs.iter().all(|r| {
-            r.url.scheme == first.url.scheme
-                && r.url.host == first.url.host
-                && r.url.port == first.url.port
-        });
-    let all_eligible = reqs.iter().all(pool_eligible);
-
-    if !same_origin_https || !all_eligible || !shared_available() {
-        // Preconditions not met — fall back to issuing each request on its
-        // own, sequentially. Still correct, just not multiplexed.
+    // Resolve *before* comparing routes. Keep a failed policy decision in
+    // its slot so it can never turn into an unproxied request.
+    let prepared: Vec<Result<Request>> = reqs
+        .into_iter()
+        .map(|mut req| {
+            req.url.set_idn(req.idn)?;
+            req.apply_proxy_resolver()?;
+            req.select_hop_connector();
+            Ok(req)
+        })
+        .collect();
+    let can_share = prepared[0].as_ref().is_ok_and(|first| {
+        let key = PoolKey::from_request(first);
+        key.scheme == "https"
+            && prepared.iter().all(|entry| {
+                entry.as_ref().is_ok_and(|r| {
+                    pool_eligible(r)
+                        && matches!(
+                            r.http_version_pref,
+                            crate::HttpVersionPref::Auto | crate::HttpVersionPref::Http2Only
+                        )
+                        && PoolKey::from_request(r) == key
+                })
+            })
+    });
+    if !can_share || !shared_available() {
         let _ = writeln!(
             trace,
-            "* multiplexing preconditions not met (mixed origin / non-https / non-pool-eligible TLS); issuing requests sequentially"
+            "* multiplexing preconditions not met; issuing requests sequentially"
         );
-        return reqs.into_iter().map(|r| send(r, trace)).collect();
+        return prepared
+            .into_iter()
+            .map(|entry| entry.and_then(|r| send_sequential(r, trace)))
+            .collect();
     }
-    shared_send_multiplexed(global_via(), reqs, trace)
+    let ready = prepared
+        .into_iter()
+        .map(|entry| {
+            let mut req = entry.expect("all routes prepared");
+            req.apply_aws_sigv4();
+            req
+        })
+        .collect();
+    shared_send_multiplexed(global_via(), ready, trace)
+}
+
+/// Use the ordinary protocol dispatcher, including proxy connectors and the
+/// ALPN fallback. A batch never follows redirects, even on this path.
+fn send_sequential(req: Request, trace: &mut dyn Write) -> Result<Response> {
+    req.follow_redirects(false).send_traced(trace)
 }
 
 // ---------------------------------------------------------------------------
@@ -5793,7 +5833,10 @@ fn shared_send_multiplexed(
                 trace,
                 "* HTTP/2 connection for multiplexing failed ({e}); issuing requests sequentially"
             );
-            return reqs.into_iter().map(|r| send(r, trace)).collect();
+            return reqs
+                .into_iter()
+                .map(|r| send_sequential(r, trace))
+                .collect();
         }
     };
     let results = run_shared_multiplexed(&conn, &reqs, trace);
@@ -9968,6 +10011,44 @@ mod tests {
             assert_eq!(rx.recv_timeout(T).unwrap().unwrap() + 8, events(20).len());
             assert_eq!(srv.accepted(), 1, "waited instead of dialing");
             crate::pool::configure(4, 32);
+        }
+
+        #[test]
+        fn direct_proxy_decisions_share_the_pool_and_batch() {
+            #[derive(Debug)]
+            struct Direct(AtomicUsize);
+            impl crate::net::ProxyResolver for Direct {
+                fn resolve(&self, _: &crate::Url) -> crate::net::ProxyChoice {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    crate::net::ProxyChoice::Direct
+                }
+            }
+
+            let srv = serve(&[], standard);
+            let policy = Arc::new(Direct(AtomicUsize::new(0)));
+            let get = || srv.get("/body/1/5").proxy_resolver(policy.clone());
+            srv.get("/body/0/1").send().unwrap();
+            get().send().unwrap();
+            get()
+                .send_reader()
+                .unwrap()
+                .read_to_end(&mut Vec::new())
+                .unwrap();
+            let mut trace = Vec::new();
+            let batch = crate::send_multiplexed_traced(vec![get(), get()], &mut trace);
+            assert!(batch.iter().all(Result::is_ok));
+            assert!(String::from_utf8(trace).unwrap().contains("(multiplexed)"));
+            assert_eq!(srv.accepted(), 1);
+            assert_eq!(policy.0.load(Ordering::SeqCst), 4);
+        }
+
+        #[test]
+        fn multiplexed_batch_respects_partitions() {
+            let srv = serve(&[], standard);
+            let get = || srv.get("/body/1/5");
+            let batch = crate::send_multiplexed(vec![get().partition("a"), get().partition("b")]);
+            assert!(batch.iter().all(Result::is_ok));
+            assert_eq!(srv.accepted(), 2);
         }
 
         /// `send_multiplexed` runs its batch on the shared connection:

@@ -65,7 +65,7 @@ issues one request at a time.
 
 ### Concurrent multiplexing (`send_multiplexed`)
 
-`rsurl::send_multiplexed(reqs: Vec<Request>, trace) -> Vec<Result<Response>>`
+`rsurl::send_multiplexed(reqs: Vec<Request>) -> Vec<Result<Response>>`
 fans out a batch of requests to **one** `https://` origin concurrently over a
 **single** HTTP/2 connection, returning one result per request in input order:
 
@@ -76,7 +76,7 @@ let reqs = vec![
     Request::get("https://nghttp2.org/").unwrap(),
     Request::get("https://nghttp2.org/httpbin/get").unwrap(),
 ];
-let results = send_multiplexed(reqs, &mut std::io::sink());
+let results = send_multiplexed(reqs);
 for r in results {
     println!("{}", r.unwrap().status);
 }
@@ -92,9 +92,11 @@ demultiplexed to their stream by id; each request gets its own `Response`. A
 single stream's `RST_STREAM` (or per-stream protocol error) fails only that
 request while the others complete; a `GOAWAY` fails streams above the advertised
 last-stream-id and lets the lower ones finish. The connection is returned to the
-pool when still usable. Mixed-origin, non-`https`, or non-pool-eligible (`-k` /
-`--cacert`) batches fall back to issuing each request sequentially, still
-returning correct in-order results. The `-v` trace labels lines per stream
+pool when still usable. Each request resolves its proxy once. Requests with a
+direct decision can reuse the direct pool. Mixed origins, routes or partitions,
+non-`https` URLs and incompatible TLS or protocol settings use sequential
+dispatch with each request's own route. Results stay in input order.
+`send_multiplexed_traced` labels trace lines per stream
 (`> [stream 3] GET …`, `< [stream 3] HTTP/2 200`) so interleaved output stays
 readable.
 
