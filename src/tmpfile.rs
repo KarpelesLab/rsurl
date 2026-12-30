@@ -173,6 +173,16 @@ impl TempBlob {
         Ok(())
     }
 
+    /// Open an independent, seekable reader at byte zero without copying the
+    /// payload. Each reader borrows the blob and sees changes made via
+    /// [`write_at`](Self::write_at) or [`set_len`](Self::set_len).
+    ///
+    /// The blob itself also implements [`Read`] and [`Seek`] for callers
+    /// that can give the consumer ownership.
+    pub fn reader(&self) -> impl Read + Seek + Send + '_ {
+        BlobReader { blob: self, pos: 0 }
+    }
+
     /// Read into `buf` from absolute offset `at`, returning how many bytes were
     /// read (`0` at or past the end). Does not move the [`Read`] cursor.
     pub fn read_at(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
@@ -180,12 +190,17 @@ impl TempBlob {
         if buf.is_empty() || at >= len {
             return Ok(0);
         }
-        let cap = ((len - at) as usize).min(buf.len());
+        // Clamp before narrowing so 4 GiB remaining does not look like EOF on ILP32.
+        let cap = (len - at).min(buf.len() as u64) as usize;
         match &*self.read_guard() {
             Backing::Mem(v) => {
                 let start = usize_len(at)?;
-                let n = cap.min(v.len().saturating_sub(start));
-                buf[..n].copy_from_slice(&v[start..start + n]);
+                // The blob may have been truncated since we sampled its length.
+                let Some(rest) = v.get(start..) else {
+                    return Ok(0);
+                };
+                let n = cap.min(rest.len());
+                buf[..n].copy_from_slice(&rest[..n]);
                 Ok(n)
             }
             Backing::File(f) => read_at_file(f, &mut buf[..cap], at),
@@ -292,26 +307,43 @@ impl Read for TempBlob {
 
 impl Seek for TempBlob {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let want = match from {
-            SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => offset(self.len(), d),
-            SeekFrom::Current(d) => offset(self.pos, d),
-        };
-        match want {
-            Some(p) => {
-                self.pos = p;
-                Ok(p)
-            }
-            None => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek to a negative or overflowing position",
-            )),
-        }
-    }
-
-    fn stream_position(&mut self) -> io::Result<u64> {
+        self.pos = seek_position(self.pos, self.len(), from)?;
         Ok(self.pos)
     }
+}
+
+struct BlobReader<'a> {
+    blob: &'a TempBlob,
+    pos: u64,
+}
+
+impl Read for BlobReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.blob.read_at(buf, self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for BlobReader<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.pos = seek_position(self.pos, self.blob.len(), from)?;
+        Ok(self.pos)
+    }
+}
+
+fn seek_position(pos: u64, len: u64, from: SeekFrom) -> io::Result<u64> {
+    match from {
+        SeekFrom::Start(n) => Some(n),
+        SeekFrom::End(d) => offset(len, d),
+        SeekFrom::Current(d) => offset(pos, d),
+    }
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "seek to a negative or overflowing position",
+        )
+    })
 }
 
 /// Appends at the end of the blob. The [`Read`] cursor is not touched.
@@ -595,6 +627,45 @@ mod tests {
             assert_eq!(b.read_at(&mut buf, 999).unwrap(), 0);
             assert!(b.seek(SeekFrom::End(-99)).is_err());
         }
+    }
+
+    #[test]
+    fn readers_have_independent_positions_across_spill_and_truncation() {
+        let mut blob = TempBlob::with_threshold(4);
+        blob.write_all(b"abcd").unwrap();
+        blob.seek(SeekFrom::Start(2)).unwrap();
+        {
+            let mut a = blob.reader();
+            let mut b = blob.reader();
+            let mut pair = [0; 2];
+            a.read_exact(&mut pair).unwrap();
+            assert_eq!(pair, *b"ab");
+            blob.write_at(4, b"ef").unwrap();
+            assert!(!blob.is_in_memory());
+            b.seek(SeekFrom::End(-2)).unwrap();
+            b.read_exact(&mut pair).unwrap();
+            assert_eq!(pair, *b"ef");
+            assert!(a.seek(SeekFrom::Current(-3)).is_err());
+            a.read_exact(&mut pair).unwrap();
+            assert_eq!(pair, *b"cd");
+            blob.set_len(3).unwrap();
+            assert_eq!(a.read(&mut pair).unwrap(), 0);
+            b.rewind().unwrap();
+            b.read_exact(&mut pair).unwrap();
+            assert_eq!(pair, *b"ab");
+        }
+        assert_eq!(blob.stream_position().unwrap(), 2);
+    }
+
+    #[cfg(all(target_pointer_width = "32", target_os = "linux"))]
+    #[test]
+    fn reader_does_not_truncate_a_four_gib_remaining_length() {
+        let blob = TempBlob::with_threshold(0);
+        blob.set_len(1u64 << 32).unwrap();
+        blob.write_at(0, b"x").unwrap();
+        let mut byte = [0];
+        blob.reader().read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"x");
     }
 
     #[test]

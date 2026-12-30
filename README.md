@@ -193,6 +193,7 @@ tmp.seek(SeekFrom::Start(512))?;      // Read + Seek …
 let mut buf = [0u8; 64];
 tmp.read_exact(&mut buf)?;
 tmp.read_at(&mut buf, 0)?;            // … plus positional reads (Go's ReaderAt)
+tmp.reader().read_exact(&mut buf)?;   // independent cursor starting at byte 0
 tmp.close()?;                         // or just drop it
 ```
 
