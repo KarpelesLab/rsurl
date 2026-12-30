@@ -5638,7 +5638,7 @@ pub(crate) fn open_reader(
     use crate::http::HttpVersionPref;
     let required = matches!(req.http_version_pref, HttpVersionPref::Http2Only);
     let wanted = required || matches!(req.http_version_pref, HttpVersionPref::Auto);
-    if req.url.scheme != "https" || !wanted || !shared_available() {
+    if req.url.scheme != "https" || !wanted || !req.connector.is_direct() || !shared_available() {
         return Ok(None);
     }
     if prefers_h1(req) {

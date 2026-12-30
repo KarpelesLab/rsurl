@@ -418,24 +418,21 @@ fn send_reader_errors_on_truncated_length_body() {
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
-/// `send_reader` over a non-direct transport (here a custom connector) can't
-/// stream off the socket, so it takes the buffered fallback — which still
-/// returns the raw, undecoded body (decompression forced off on that path too).
+/// Custom connectors stream through the same HTTP/1.1 framing driver.
 #[test]
-fn send_reader_buffers_via_custom_connector() {
+fn send_reader_preserves_raw_body_via_custom_connector() {
     use rsurl::net::{Connector, NetStream};
     use std::io::Read;
     use std::sync::Arc;
     use std::time::Duration;
 
-    let plain = b"buffered fallback body".to_vec();
+    let plain = b"custom connector body".to_vec();
     let gz = compcol::vec::compress_to_vec::<compcol::gzip::Gzip>(&plain).unwrap();
     let gz_for_server = gz.clone();
     let server = TestServer::start(move |_req: SReq| {
         SResp::ok(gz_for_server.clone()).header("Content-Encoding", "gzip")
     });
 
-    // A custom connector is non-direct, which forces send_reader's buffered path.
     #[derive(Debug)]
     struct DirectDial;
     impl Connector for DirectDial {
@@ -460,7 +457,7 @@ fn send_reader_buffers_via_custom_connector() {
     reader.read_to_end(&mut got).unwrap();
     assert_eq!(
         got, gz,
-        "buffered fallback must still hand back raw undecoded bytes",
+        "a connector must still hand back raw undecoded bytes",
     );
 }
 
@@ -1198,6 +1195,58 @@ fn http_proxy_reuses_only_matching_routes() {
     assert_eq!(origin.accept_count.load(Ordering::SeqCst), 1);
     assert_eq!(auth("p").send().unwrap().body, b"Basic dTpw");
     assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn proxy_pool_shared_across_reader_download_and_buffered_sends() {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    let proxy = TestServer::start_keepalive(|r| SResp::ok(r.path));
+    let url = "http://origin.invalid/body";
+    let get = || Request::get(url).unwrap().proxy(&proxy.url("")).unwrap();
+    assert_eq!(get().send().unwrap().body, url.as_bytes());
+    let mut body = String::new();
+    get()
+        .send_reader()
+        .unwrap()
+        .read_to_string(&mut body)
+        .unwrap();
+    assert_eq!(body, url);
+    let mut sink = Vec::new();
+    get()
+        .send_download(&mut sink, None, &mut std::io::sink())
+        .unwrap();
+    assert_eq!(sink, url.as_bytes());
+    assert_eq!(get().send().unwrap().body, url.as_bytes());
+    assert_eq!(proxy.accept_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn proxy_reader_redirect_rechecks_bypass() {
+    use std::io::Read;
+    let origin = TestServer::start(|r| {
+        assert_eq!(r.path, "/end");
+        assert!(r.header("proxy-authorization").is_none());
+        SResp::ok("direct")
+    });
+    let target = origin.url("/end");
+    let proxy = TestServer::start(move |r| {
+        assert_eq!(r.path, "http://origin.invalid/start");
+        SResp::status(302).header("Location", &target)
+    });
+    let mut reader = Request::get("http://origin.invalid/start")
+        .unwrap()
+        .proxy(&proxy.url(""))
+        .unwrap()
+        .proxy_user("u", "p")
+        .unwrap()
+        .no_proxy(["127.0.0.1"])
+        .follow_redirects(true)
+        .send_reader()
+        .unwrap();
+    let mut body = String::new();
+    reader.read_to_string(&mut body).unwrap();
+    assert_eq!(body, "direct");
 }
 
 #[test]

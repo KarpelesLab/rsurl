@@ -1040,10 +1040,9 @@ impl Request {
     /// the `sink` (e.g. a file) is the only bound, so arbitrarily large files
     /// stream through without being truncated.
     ///
-    /// Streaming applies only to a direct (no proxy / custom connector)
-    /// HTTP/1.1 connection whose final response has no `Content-Encoding`.
-    /// Every other case (HTTP/2 or /3, a proxy, a compressed or empty body)
-    /// falls back to the buffered path and writes the resulting body to `sink`.
+    /// HTTP/1.1 streams over direct and proxied connections. Supported
+    /// HTTP/2 and HTTP/3 transfers also stream. Some combinations of content
+    /// encoding, framing and redirects require a buffered fallback.
     /// The returned [`Response`] carries the final status/headers; its `body`
     /// is empty because the bytes went to `sink`.
     pub fn send_download(
@@ -1077,11 +1076,9 @@ impl Request {
     /// since its whole purpose is the raw body). Transfer framing (`chunked` /
     /// `Content-Length`) is still removed.
     ///
-    /// On a direct HTTP/1.1 connection the body streams straight off the socket
-    /// (over HTTP/1.1 for both `http://` and `https://`), whatever its framing:
-    /// a chunked body is de-chunked incrementally. A custom/SOCKS/HTTPS-proxy
-    /// connector, or a forced `--http3` preference, is buffered via the normal
-    /// send path; the `Read` is identical either way.
+    /// HTTP/1.1 streams directly from the transport, including forward
+    /// proxies, CONNECT tunnels, SOCKS and custom connectors. Chunked bodies
+    /// are de-chunked incrementally. Forced HTTP/3 uses a buffered fallback.
     ///
     /// Over `https://`, HTTP/2 is used when the server selects it (and
     /// `--http1.1` is not forced). The body is then read off one stream of the
@@ -1108,23 +1105,15 @@ impl Request {
         let mut req = self;
         req.url.set_idn(req.idn)?;
         req.apply_proxy_resolver()?;
-        // Only a direct connection with no forced HTTP/2/3 streams off the
-        // socket; everything else buffers the raw body and reads it back.
-        let streamable = req.connector.is_direct()
-            && req.proxy.is_none()
-            && match req.http_version_pref {
-                HttpVersionPref::Http3Only => false,
-                // Forced HTTP/2 streams only where HTTP/2 exists (https).
-                HttpVersionPref::Http2Only => req.url.scheme == "https",
-                _ => true,
-            }
-            && (req.url.scheme == "http" || req.url.scheme == "https");
+        let streamable = matches!(req.url.scheme.as_str(), "http" | "https")
+            && !matches!(req.http_version_pref, HttpVersionPref::Http3Only);
         if !streamable {
             return buffered_body_reader(req, trace);
         }
-        req.cancel_check()?;
         let mut hops_left = req.max_redirs;
         loop {
+            req.cancel_check()?;
+            req.select_hop_connector();
             req.apply_aws_sigv4();
             // HTTP/2, when the server speaks it: the body is read off a stream
             // of the pooled connection (see `http2::open_reader`).
@@ -1146,6 +1135,7 @@ impl Request {
                 }
                 // HTTP/2 is required but cannot be streamed here.
                 None if matches!(req.http_version_pref, HttpVersionPref::Http2Only) => {
+                    req.max_redirs = hops_left;
                     return buffered_body_reader(req, trace);
                 }
                 // Not HTTP/2: stream over HTTP/1.1.
@@ -1203,19 +1193,24 @@ impl Request {
         self.cancel_check()?;
         self.url.set_idn(self.idn)?;
         self.apply_proxy_resolver()?;
-        let direct = self.connector.is_direct() && self.proxy.is_none();
-        // HTTP/1.1 streaming (plaintext, or `--http1.1`) — follows redirects and
-        // manages cookies itself.
-        let h1_streamable = direct
-            && (self.url.scheme == "http"
-                || matches!(self.http_version_pref, HttpVersionPref::Http11Only));
+        self.select_hop_connector();
+        // HTTP/1.1 handles forwarding and CONNECT as well as the stream
+        // supplied by a SOCKS, HTTPS-proxy or custom connector.
+        let tcp = self.connector.is_direct();
+        let h1_streamable = match self.url.scheme.as_str() {
+            "http" => self.http_version_pref != HttpVersionPref::Http3Only,
+            "https" => {
+                self.http_version_pref == HttpVersionPref::Http11Only
+                    || (self.http_version_pref == HttpVersionPref::Auto
+                        && (!tcp || crate::http2::prefers_h1(&self)))
+            }
+            _ => false,
+        };
         if h1_streamable {
             return self.stream_h1(sink, jar, trace, on_head);
         }
-        // HTTP/2 streaming for a direct https GET when h2 is allowed and we are
-        // not following redirects (the buffered path handles cross-protocol
-        // redirect chains). A custom/proxy connector or `--http1.1` skips this.
-        let h2_streamable = direct
+        // HTTP/2 can also stream through an HTTP proxy's CONNECT tunnel.
+        let h2_streamable = tcp
             && self.url.scheme == "https"
             && !self.follow_redirects
             && matches!(
@@ -1224,7 +1219,6 @@ impl Request {
             );
         if h2_streamable {
             let mut req = self;
-            req.url.set_idn(req.idn)?;
             // Attach jar cookies to the request, then ingest Set-Cookie below.
             if let Some(j) = jar.as_deref_mut() {
                 attach_jar_cookies(j, &mut req.headers, &req.url);
@@ -1265,7 +1259,7 @@ impl Request {
         // HTTP/3 streaming for a direct https GET under `--http3`/`--http3-only`
         // when not following redirects. On a QUIC transport failure with
         // `--http3` (not `--http3-only`), retry the request over the Auto path.
-        let h3_streamable = direct
+        let h3_streamable = tcp
             && h3_route_blocker(&self).is_none()
             && self.url.scheme == "https"
             && !self.follow_redirects
@@ -1275,7 +1269,6 @@ impl Request {
             );
         if h3_streamable {
             let mut req = self;
-            req.url.set_idn(req.idn)?;
             if let Some(j) = jar.as_deref_mut() {
                 attach_jar_cookies(j, &mut req.headers, &req.url);
             }
@@ -1347,7 +1340,6 @@ impl Request {
         mut on_head: Option<HeadObserver>,
     ) -> Result<Response> {
         let mut req = self;
-        req.url.set_idn(req.idn)?;
         let mut hops_left = req.max_redirs;
         let mut first_hop = true;
         loop {
@@ -1355,6 +1347,7 @@ impl Request {
             let use_jar = req.jar_through_redirects || first_hop;
             // Attach a jar-managed Cookie header to a snapshot of the request.
             let mut snapshot = req.clone();
+            snapshot.select_hop_connector();
             if let Some(j) = jar.as_deref_mut().filter(|_| use_jar) {
                 attach_jar_cookies(j, &mut snapshot.headers, &snapshot.url);
             }
@@ -1992,13 +1985,9 @@ impl Response {
 /// `Content-Length`) is still removed — that's hop-by-hop framing, not content
 /// coding.
 ///
-/// On a direct HTTP/1.1 connection with a `Content-Length`, chunked, or
-/// connection-close-delimited body, the bytes stream straight off the socket
-/// and are never all held in memory at once. A custom/SOCKS/HTTPS-proxy
-/// connector, or a forced HTTP/3 preference, is buffered once and then read
-/// back from memory — the `Read` interface is identical either way. An HTTP/2
-/// response body is read incrementally off its stream; see
-/// [`Request::send_reader`].
+/// HTTP/1.1 streams bodies of any framing over direct and proxied transports.
+/// HTTP/2 reads one stream incrementally. Forced HTTP/3 reads a buffered body.
+/// See [`Request::send_reader`].
 ///
 /// # Connection reuse
 ///
@@ -2085,6 +2074,22 @@ impl H1Machine {
     }
 }
 
+/// Only native TCP sockets can return to the pool. Both transports use
+/// the same HTTP framing, TLS engine and incremental driver.
+enum H1Socket {
+    Tcp(TcpStream),
+    Connector(Box<dyn NetStream>),
+}
+
+impl H1Socket {
+    fn stream(&mut self) -> &mut dyn NetStream {
+        match self {
+            Self::Tcp(tcp) => tcp,
+            Self::Connector(stream) => stream.as_mut(),
+        }
+    }
+}
+
 /// An HTTP/1.1 response body being streamed off its connection: the socket, the
 /// sans-IO exchange ([`ClientExchange`], under [`TlsClient`] for `https://`) and
 /// the pull-form blocking driver ([`Pump`]) that steps it on demand. This is the
@@ -2103,7 +2108,7 @@ impl H1Machine {
 struct H1Stream {
     /// The live connection; `None` once it was released to the pool, closed at
     /// the end of the body, or dropped after a failure.
-    conn: Option<(TcpStream, H1Machine)>,
+    conn: Option<(H1Socket, H1Machine)>,
     pump: crate::io::blocking::Pump,
     /// Body bytes decoded off the wire and not yet handed to the reader.
     chunk: Vec<u8>,
@@ -2131,8 +2136,8 @@ impl H1Stream {
             return Ok(None);
         };
         match machine {
-            H1Machine::Plain(m) => self.pump.next_event(&mut **m, tcp),
-            H1Machine::Tls(m) => self.pump.next_event(&mut **m, tcp),
+            H1Machine::Plain(m) => self.pump.next_event(&mut **m, tcp.stream()),
+            H1Machine::Tls(m) => self.pump.next_event(&mut **m, tcp.stream()),
         }
     }
 
@@ -2166,32 +2171,23 @@ impl H1Stream {
         let Some((tcp, machine)) = self.conn.take() else {
             return Ok(());
         };
-        let key = self.pool_key.take();
-        match machine {
-            H1Machine::Plain(_) => {
-                if let Some(key) = key {
-                    crate::pool::core_plain()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .release(key, tcp);
-                    self.pooled = true;
-                }
+        if let H1Machine::Tls(tls) = &machine {
+            if self.close_delimited && !tls.received_close_notify() {
+                return Err(Error::UnexpectedEof);
             }
-            H1Machine::Tls(tls) => {
-                // TLS-1 (as in `run_https_core`): a body framed by the
-                // connection close is only complete if that close was
-                // authenticated with `close_notify`.
-                if self.close_delimited && !tls.received_close_notify() {
-                    return Err(Error::UnexpectedEof);
-                }
-                if let Some(key) = key {
-                    crate::pool::core_tls()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .release(key, (tcp, tls.into_engine()));
-                    self.pooled = true;
-                }
+        }
+        if let (Some(key), H1Socket::Tcp(tcp)) = (self.pool_key.take(), tcp) {
+            match machine {
+                H1Machine::Plain(_) => crate::pool::core_plain()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release(key, tcp),
+                H1Machine::Tls(tls) => crate::pool::core_tls()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release(key, (tcp, tls.into_engine())),
             }
+            self.pooled = true;
         }
         self.done = true;
         Ok(())
@@ -2306,7 +2302,6 @@ struct H1Opened {
 
 /// Send `req` over HTTP/1.1 (ALPN unset) and return once the response head has
 /// arrived, leaving the body to be streamed off the returned [`H1Stream`].
-/// Direct, no-proxy use only (the streamed entry points buffer everything else).
 ///
 /// Connection handling is `send`'s: a pool-eligible request
 /// ([`h1_pool_eligible`]) first tries a warm connection parked under
@@ -2327,7 +2322,7 @@ fn open_h1_stream(req: &Request, trace: &mut dyn Write) -> Result<H1Opened> {
             // Every failure of this call precedes the response head, so the
             // "no response had started" condition of the retry rule holds.
             match start_h1_stream(
-                tcp,
+                H1Socket::Tcp(tcp),
                 transport,
                 req,
                 request_bytes.clone(),
@@ -2357,13 +2352,18 @@ fn open_h1_stream(req: &Request, trace: &mut dyn Write) -> Result<H1Opened> {
 
     let start = std::time::Instant::now();
     let mut timing = Timing::default();
-    let (mut tcp, cancel, namelookup) = tcp_connect_cancellable(req, trace)?;
-    timing.namelookup = namelookup;
+    let (mut socket, cancel) = if req.connector.is_direct() {
+        let (tcp, cancel, namelookup) = tcp_connect_cancellable(req, trace)?;
+        timing.namelookup = namelookup;
+        (H1Socket::Tcp(tcp), cancel)
+    } else {
+        (H1Socket::Connector(connector_connect(req, trace)?), None)
+    };
     let connect = start.elapsed();
     timing.connect = Some(connect);
     timing.pretransfer = Some(connect);
     let transport = if https {
-        let engine = core_tls_handshake(&mut tcp, req, trace)?;
+        let engine = core_tls_handshake(socket.stream(), req, trace)?;
         let appconnect = start.elapsed();
         timing.appconnect = Some(appconnect);
         timing.pretransfer = Some(appconnect);
@@ -2371,8 +2371,15 @@ fn open_h1_stream(req: &Request, trace: &mut dyn Write) -> Result<H1Opened> {
     } else {
         H1Transport::Plain
     };
-    let (head, body, tls) =
-        start_h1_stream(tcp, transport, req, request_bytes, may_pool, cancel, trace)?;
+    let (head, body, tls) = start_h1_stream(
+        socket,
+        transport,
+        req,
+        request_bytes,
+        may_pool,
+        cancel,
+        trace,
+    )?;
     timing.starttransfer = Some(start.elapsed());
     Ok(H1Opened {
         head,
@@ -2389,7 +2396,7 @@ fn open_h1_stream(req: &Request, trace: &mut dyn Write) -> Result<H1Opened> {
 /// ([`head_is_reusable`]). A response without a body is complete on return, its
 /// connection already back in the pool.
 fn start_h1_stream(
-    tcp: TcpStream,
+    socket: H1Socket,
     transport: H1Transport,
     req: &Request,
     request_bytes: Vec<u8>,
@@ -2414,7 +2421,7 @@ fn start_h1_stream(
         }
     };
     let mut body = H1Stream {
-        conn: Some((tcp, machine)),
+        conn: Some((socket, machine)),
         pump: crate::io::blocking::Pump::new(),
         chunk: Vec::new(),
         pos: 0,
@@ -2458,7 +2465,7 @@ fn h1_pool_checkout(req: &Request) -> Option<(TcpStream, H1Transport)> {
 /// exchange in a [`TlsClient`](crate::proto::tls::TlsClient), exactly like one
 /// checked out of the pool.
 fn core_tls_handshake(
-    tcp: &mut TcpStream,
+    tcp: &mut dyn NetStream,
     req: &Request,
     trace: &mut dyn Write,
 ) -> Result<crate::pool::CoreTlsEngine> {
@@ -2509,8 +2516,8 @@ fn core_tls_handshake(
 }
 
 /// Buffered fallback for [`Request::send_reader`] on transports that don't
-/// expose an incremental socket reader (custom/SOCKS/HTTPS-proxy connector or a
-/// forced HTTP/2/3 preference): run the normal send path with decompression
+/// expose an incremental reader (a forced HTTP/2 or HTTP/3 preference
+/// without a streaming transport): run the normal send path with decompression
 /// forced off, then serve the raw body from memory. Redirects, cookies (none
 /// here), and HTTP/2/3 are all handled by `send_to`.
 fn buffered_body_reader(mut req: Request, trace: &mut dyn Write) -> Result<BodyReader> {
@@ -6034,7 +6041,7 @@ mod tests {
     // --- Review fixes: 1xx, pooling, redirects, framing, auth, signing ---
 
     /// Read one request (head + Content-Length body) off `sock`; `None` on EOF.
-    fn read_request(sock: &mut std::net::TcpStream) -> Option<String> {
+    fn read_request(sock: &mut impl Read) -> Option<String> {
         let mut buf = Vec::new();
         let mut byte = [0u8; 1];
         while !buf.ends_with(b"\r\n\r\n") {
@@ -6329,6 +6336,72 @@ mod tests {
         // Overflowing hex sizes are rejected, not wrapped.
         let mut r = io::Cursor::new(b"1FFFFFFFFFFFFFFFF\r\n".to_vec());
         assert!(matches!(read_chunked(&mut r), Err(Error::BadResponse(_))));
+    }
+
+    // The proxy withholds the end of the body until the caller has actually
+    // read the first chunk. A buffered reader would deadlock until timeout.
+    fn check_proxy_reader(https: bool) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://u:p@{}", listener.local_addr().unwrap());
+        let (resume, wait) = std::sync::mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        let server = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(timeout)).unwrap();
+            let request = read_request(&mut tcp).unwrap();
+            assert!(request.contains("Proxy-Authorization: Basic dTpw\r\n"));
+            let mut stream: Box<dyn Write> = if https {
+                assert!(request.starts_with("CONNECT localhost:443 HTTP/1.1\r\n"));
+                tcp.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .unwrap();
+                let mut tls = crate::tls::test_server::accept_trusted(&tcp).unwrap();
+                let inner = read_request(&mut tls).unwrap();
+                assert!(inner.starts_with("GET /stream HTTP/1.1\r\n"));
+                assert!(!inner.to_ascii_lowercase().contains("proxy-authorization"));
+                Box::new(tls)
+            } else {
+                assert!(request.starts_with("GET http://localhost/stream HTTP/1.1\r\n"));
+                Box::new(&mut tcp)
+            };
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\none\r\n").unwrap();
+            stream.flush().unwrap();
+            wait.recv_timeout(timeout)
+                .expect("client buffered the response");
+            stream.write_all(b"3\r\ntwo\r\n0\r\n\r\n").unwrap();
+            stream.flush().unwrap();
+            drop(stream);
+            crate::test_support::graceful_close(&mut tcp);
+        });
+        let scheme = if https { "https" } else { "http" };
+        let mut req = Request::get(&format!("{scheme}://localhost/stream"))
+            .unwrap()
+            .proxy(&proxy)
+            .unwrap()
+            .http11_only()
+            .read_timeout(Some(timeout));
+        let ca = crate::tls::test_server::ca_file();
+        if https {
+            req = req.ca_bundle(ca.to_str().unwrap());
+        }
+        let mut reader = req.send_reader().unwrap();
+        let _ = std::fs::remove_file(ca);
+        assert_eq!(reader.status(), 200);
+        let mut first = [0; 3];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"one");
+        resume.send(()).unwrap();
+        assert_eq!(read_all(reader), b"two");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn send_reader_streams_through_forward_proxy() {
+        check_proxy_reader(false);
+    }
+
+    #[test]
+    fn send_reader_streams_through_connect_tunnel() {
+        check_proxy_reader(true);
     }
 
     #[test]
@@ -6850,7 +6923,7 @@ mod tests {
         let (mut tcp, _g, _) = tcp_connect_cancellable(&req, &mut io::sink()).unwrap();
         let engine = core_tls_handshake(&mut tcp, &req, &mut io::sink()).unwrap();
         let (head, mut body, tls) = start_h1_stream(
-            tcp,
+            H1Socket::Tcp(tcp),
             H1Transport::Tls(Box::new(engine)),
             &req,
             request(&req),
@@ -6883,7 +6956,7 @@ mod tests {
 
         // Leg 3 (streamed) resumes what the buffered path parked.
         let (_, body, _) = start_h1_stream(
-            tcp,
+            H1Socket::Tcp(tcp),
             H1Transport::Tls(Box::new(engine)),
             &req,
             request(&req),
@@ -6954,7 +7027,7 @@ mod tests {
             let mut bytes = Vec::new();
             write_request(&mut bytes, &req, false, &mut io::sink()).unwrap();
             let (head, mut body, _) = start_h1_stream(
-                tcp,
+                H1Socket::Tcp(tcp),
                 H1Transport::Tls(Box::new(engine)),
                 &req,
                 bytes,
