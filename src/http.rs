@@ -8,7 +8,7 @@ use crate::net::{Connector, DeadlineStream, DirectConnector, NetStream};
 use crate::proto::http1::{ClientExchange, Event as Http1Event};
 use crate::url::Url;
 
-const DEFAULT_USER_AGENT: &str = concat!("rsurl/", env!("CARGO_PKG_VERSION"));
+pub(crate) const DEFAULT_USER_AGENT: &str = concat!("rsurl/", env!("CARGO_PKG_VERSION"));
 pub(crate) const MAX_HEADER_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 
@@ -1192,13 +1192,34 @@ impl Request {
     fn send_download_observed(
         self,
         sink: &mut dyn Write,
-        jar: Option<&mut crate::cookie::CookieJar>,
+        mut jar: Option<&mut crate::cookie::CookieJar>,
         trace: &mut dyn Write,
-        on_head: Option<HeadObserver>,
+        mut on_head: Option<HeadObserver>,
     ) -> Result<Response> {
         let cancel = self.cancel.clone();
         let started = std::time::Instant::now();
-        let mut r = self.send_download_dispatch(sink, jar, trace, on_head);
+        // Same fallback reason as `send_once`'s: `send_download_dispatch`
+        // never calls it, so a sockets-less host fails here too. No
+        // streaming `wasi:http` bridge exists, so the fallback buffers the
+        // whole response and writes it to `sink` in one `write_all`.
+        #[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+        let fallback_req =
+            (crate::wasi_http::applicable(&self) && self.can_replay_body()).then(|| self.clone());
+        let head_reborrow: Option<HeadObserver> = match &mut on_head {
+            Some(f) => Some(&mut **f),
+            None => None,
+        };
+        // Reborrowed, not moved, so `jar` stays available for the fallback
+        // below (a no-op on other targets, where clippy flags it instead).
+        #[allow(clippy::needless_option_as_deref)]
+        let mut r = self.send_download_dispatch(sink, jar.as_deref_mut(), trace, head_reborrow);
+        #[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+        if let (true, Some(req)) = (
+            r.as_ref().is_err_and(io_err_suggests_missing_wasi_sockets),
+            fallback_req,
+        ) {
+            r = send_buffered_as_download(req, sink, jar, trace, on_head);
+        }
         if let Ok(resp) = &mut r {
             resp.timing.total = Some(started.elapsed());
         }
@@ -1489,11 +1510,29 @@ impl Request {
         if !self.verify_tls && self.url.scheme == "https" {
             let _ = writeln!(trace, "* WARNING: certificate verification disabled (-k)");
         }
-        match self.url.scheme.as_str() {
+        // Kept only for the fallback below; a no-op otherwise. Native stays
+        // primary, since it preserves header casing, reason phrase, TLS
+        // info, and timing, which `wasi:http` cannot (see `src/wasi_http.rs`).
+        #[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+        let fallback =
+            (crate::wasi_http::applicable(&self) && self.can_replay_body()).then(|| self.clone());
+        let result = match self.url.scheme.as_str() {
             "http" => send_plain(self, trace),
             "https" => send_https(self, trace),
-            other => Err(Error::UnsupportedScheme(other.to_string())),
+            other => return Err(Error::UnsupportedScheme(other.to_string())),
+        };
+        #[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+        if let (true, Some(req)) = (
+            result
+                .as_ref()
+                .is_err_and(io_err_suggests_missing_wasi_sockets),
+            fallback,
+        ) {
+            // No response arrived, so no bytes reached the server: retrying
+            // over `wasi:http` cannot double-submit.
+            return crate::wasi_http::send_once(&req, trace);
         }
+        result
     }
 
     /// Send the request, then walk through `3xx Location` chains if
@@ -1601,8 +1640,58 @@ impl Request {
     }
 }
 
+/// Whether `e` looks like a missing `wasi:sockets` capability rather than an
+/// ordinary network failure.
+///
+/// Only a missing capability is worth retrying over `wasi:http`: a clean
+/// [`io::ErrorKind`] like `ConnectionRefused` means `wasi:sockets` works and
+/// this dial just failed on its own (wrong port, firewalled, down) — retrying
+/// it would fail too, and change curl's expected exit code (see
+/// `write_out_reports_failures_and_final_url`). A missing capability instead
+/// surfaces as a raw, unclassified error: `Other`/`Uncategorized` with no
+/// `raw_os_error` under wasmtime, or `Other` with a generic `EIO` (29)
+/// under wasi-libc (a real browser's JCO host).
+#[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+fn io_err_suggests_missing_wasi_sockets(e: &Error) -> bool {
+    let Error::Io(e) = e else { return false };
+    !matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::AddrNotAvailable
+    )
+}
+
 fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// The `wasi-http` fallback for [`Request::send_download_observed`]: runs
+/// the request on the buffered engine ([`Request::send_to_inner`], which has
+/// its own fallback in [`Request::send_once`]), then delivers it through the
+/// streaming contract — `on_head` once, body written to `sink`, empty `body`
+/// on the returned [`Response`].
+#[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+fn send_buffered_as_download(
+    req: Request,
+    sink: &mut dyn Write,
+    jar: Option<&mut crate::cookie::CookieJar>,
+    trace: &mut dyn Write,
+    mut on_head: Option<HeadObserver>,
+) -> Result<Response> {
+    let resp = req.send_to_inner(trace, jar)?;
+    if let Some(obs) = on_head.take() {
+        obs(&resp.head());
+    }
+    sink.write_all(&resp.body)?;
+    Ok(Response {
+        body: Vec::new(),
+        ..resp
+    })
 }
 
 /// The `Location` a 3xx asks us to follow, if any. An empty value is treated
@@ -3964,7 +4053,7 @@ fn header_value_has_forbidden(value: &str) -> bool {
 /// Reject a `(name, value)` pair that could not be safely serialised onto the
 /// wire — a name outside the RFC 7230 token set, or a name/value carrying
 /// CR, LF, or NUL.
-fn validate_header(name: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_header(name: &str, value: &str) -> Result<()> {
     if !is_valid_header_name(name) {
         return Err(Error::BadResponse(format!("invalid header name: {name:?}")));
     }
@@ -4006,7 +4095,7 @@ fn uri_host(host: &str) -> String {
 
 /// Reject a request method that carries CR, LF, a space, or any control char —
 /// any of which would corrupt the request line / forge an extra line.
-fn validate_method(method: &str) -> Result<()> {
+pub(crate) fn validate_method(method: &str) -> Result<()> {
     if method.is_empty() || method.bytes().any(|b| b < 0x20 || b == 0x7f || b == b' ') {
         return Err(Error::BadResponse(format!("invalid method: {method:?}")));
     }

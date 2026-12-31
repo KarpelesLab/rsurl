@@ -24,7 +24,7 @@
 
 // On wasm the socket-registration machinery here is unused (the browser's own
 // abort path would drive cancellation), so silence dead-code on that target.
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#![cfg_attr(all(target_arch = "wasm32", not(target_os = "wasi")), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};

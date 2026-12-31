@@ -61,7 +61,6 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -539,7 +538,7 @@ enum FormExtra {
     HeadersFile(String),
 }
 
-pub fn main() -> ExitCode {
+pub fn main() -> u8 {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     // Expand bundled short flags (-sS → -s -S) and attached values
     // (-ofile → -o file) so the rest of the pipeline sees one option per token.
@@ -549,7 +548,7 @@ pub fn main() -> ExitCode {
         Ok(v) => v,
         Err(e) => {
             eprintln!("rsurl: {e}");
-            return ExitCode::from(2);
+            return 2;
         }
     };
     // --next / -: separate independent operations, each with its own options.
@@ -561,14 +560,14 @@ pub fn main() -> ExitCode {
             Err(e) => {
                 eprintln!("rsurl: {e}");
                 eprintln!("try 'rsurl --help'");
-                return ExitCode::from(2);
+                return 2;
             }
         }
     }
 
     if ops.iter().all(|a| a.urls.is_empty()) {
         print_usage();
-        return ExitCode::from(2);
+        return 2;
     }
 
     warn_unsupported(&ops);
@@ -581,7 +580,7 @@ pub fn main() -> ExitCode {
         .iter()
         .any(|a| a.cookie_in.is_some() || a.cookie_jar.is_some());
     if ops.iter().any(|a| a.parallel) && !uses_cookies {
-        return ExitCode::from(run_parallel(&ops));
+        return run_parallel(&ops);
     }
 
     // One cookie jar shared across all operations (curl carries it over
@@ -596,7 +595,7 @@ pub fn main() -> ExitCode {
             if show_errors(jar_op) {
                 eprintln!("rsurl: {e}");
             }
-            return ExitCode::from(2);
+            return 2;
         }
     };
 
@@ -628,7 +627,7 @@ pub fn main() -> ExitCode {
             }
         }
     }
-    ExitCode::from(last_failure)
+    last_failure
 }
 
 /// True when the HTTP body will be streamed straight to a file: a file output

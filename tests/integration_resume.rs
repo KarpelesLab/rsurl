@@ -4,11 +4,15 @@
 //! Accept-Ranges + ETag) and ranged GET (206), recording the range starts it
 //! sees so the test can confirm the download actually resumed.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+use common::rsurl_cmd;
 
 const ETAG: &str = "\"v1-test\"";
 
@@ -206,6 +210,10 @@ fn fresh_resume_download_completes() {
 /// first 4 MiB chunk done in the bitmap, then require the remaining chunks to be
 /// fetched (never re-requesting the done one) and the file finalised.
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: --parallel-segments spawns real OS threads (Downloader::run_chunks), which wasm32-wasip3 cannot do"
+)]
 fn parallel_resume_skips_done_chunks() {
     const CHUNK: u64 = 4 * 1024 * 1024;
     let big: Vec<u8> = (0..(10 * 1024 * 1024u32))
@@ -308,25 +316,4 @@ fn no_range_support_falls_back_to_plain_download() {
     assert_eq!(std::fs::read(&out).unwrap(), data);
     assert!(srv.range_starts.lock().unwrap().is_empty());
     let _ = std::fs::remove_file(&out);
-}
-
-/// The `rsurl` binary under test, isolated from the developer's environment:
-/// inherited `http_proxy`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` would otherwise
-/// route requests for non-loopback test hostnames (`--resolve`, `--connect-to`)
-/// through an unrelated proxy and fail the test spuriously.
-fn rsurl_cmd() -> std::process::Command {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rsurl"));
-    for var in [
-        "http_proxy",
-        "HTTP_PROXY",
-        "https_proxy",
-        "HTTPS_PROXY",
-        "all_proxy",
-        "ALL_PROXY",
-        "no_proxy",
-        "NO_PROXY",
-    ] {
-        cmd.env_remove(var);
-    }
-    cmd
 }

@@ -36,10 +36,63 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+/// Build a `Command` to run the `rsurl` binary under test, stripped of
+/// proxy env vars that would otherwise reroute test requests.
+///
+/// Set `RSURL_WASM_RUNNER` (e.g. `wasmtime`) and `RSURL_WASM_BINARY` (a
+/// `wasm32-wasip3` build) to run that binary through the runner instead —
+/// mirrors coreutils' `UUTESTS_WASM_RUNNER`/`UUTESTS_BINARY_PATH`
+/// (`tests/uutests/src/lib/util.rs`).
+pub fn rsurl_cmd() -> Command {
+    // `http` is needed even here: `wasi-http` defaults on (see `Cargo.toml`),
+    // so every build imports `wasi:http/*` and the host must provide it just
+    // to instantiate the component.
+    rsurl_cmd_with_wasi_flags("p3,tcp,udp,allow-ip-name-lookup,inherit-network,http")
+}
+
+/// Like [`rsurl_cmd`], but under `RSURL_WASM_RUNNER` the WASI binary gets no
+/// `wasi:sockets` grant, only `wasi:http` — exercising the `wasi-http`
+/// dial path (`src/wasi_http.rs`), as on a host with no raw TCP (a browser
+/// via JCO). A no-op on the native binary.
+pub fn rsurl_cmd_http_only() -> Command {
+    rsurl_cmd_with_wasi_flags("p3,http,inherit-network")
+}
+
+fn rsurl_cmd_with_wasi_flags(wasi_flags: &str) -> Command {
+    let mut cmd = match std::env::var("RSURL_WASM_RUNNER") {
+        Ok(runner) => {
+            let bin = std::env::var("RSURL_WASM_BINARY")
+                .expect("RSURL_WASM_BINARY must name the wasm32-wasip3 rsurl binary");
+            let mut cmd = Command::new(runner);
+            // `inherit-env`: WASI doesn't inherit the host's env by default.
+            // Without it, `cmd.env(...)` below (e.g. the SSH tests' `HOME`)
+            // would reach wasmtime, not the guest.
+            cmd.args(["run", "-S", wasi_flags, "-S", "inherit-env", "--dir=/::/"]);
+            cmd.arg(bin);
+            cmd
+        }
+        Err(_) => Command::new(env!("CARGO_BIN_EXE_rsurl")),
+    };
+    for var in [
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
 
 /// One parsed HTTP request as seen by the test server.
 #[derive(Debug, Clone)]

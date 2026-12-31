@@ -11,7 +11,7 @@
 //! — the browser owns DNS, TLS, and the HTTP/WebSocket wire. rsurl's own
 //! `net`/`proto`/`tls` stack, every socket-bound protocol backend (FTP, SSH,
 //! HTTP/2, HTTP/3, BitTorrent, mail, …), and the entire *blocking* API therefore
-//! do not exist on that target — they are `#[cfg(not(target_arch = "wasm32"))]`
+//! do not exist on that target — they are `#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]`
 //! (only the backend-neutral [`tls`] vocabulary types remain, so the
 //! [`aio`] TLS builders keep one signature across targets).
 //!
@@ -42,51 +42,53 @@ mod idn;
 // Everything below opens sockets, spawns threads, or exposes the blocking API,
 // none of which exists on `wasm32-unknown-unknown`. Gated out wholesale there so
 // the crate compiles down to just the `aio` fetch/WebSocket path.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod compress;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod cookie;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod digest;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod download;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod http;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod io;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod multi;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod pool;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod proto;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod resume;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod sigv4;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod smtp;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod telnet;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod tmpfile;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod transfer;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod upload;
+#[cfg(all(target_os = "wasi", feature = "wasi-http"))]
+mod wasi_http;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(target_os = "wasi")))))]
 mod test_support;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod net;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod tls;
 /// Backend-neutral TLS vocabulary only. On wasm the browser owns TLS, so none of
 /// the native stack exists here; these types are kept so the
 /// [`aio::TlsOptions`] / [`aio::Request`] TLS builders (ignored in the browser)
 /// have the same signatures on both targets.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub mod tls {
     // `src/tls/common.rs`: plain types with no backend or I/O dependency.
     mod common;
@@ -94,41 +96,50 @@ pub mod tls {
 }
 
 // Protocol backends — each one owns a single URL scheme family. All socket-bound.
-#[cfg(all(feature = "bittorrent", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "bittorrent",
+    not(all(target_arch = "wasm32", not(target_os = "wasi")))
+))]
 pub mod bittorrent;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod dict;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod file;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod ftp;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod gopher;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod http2;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod http3;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod imap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod ldap;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod mqtt;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod pop3;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod rtsp;
-#[cfg(all(feature = "ssh", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "ssh",
+    not(all(target_arch = "wasm32", not(target_os = "wasi")))
+))]
 pub mod ssh;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod tftp;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub mod websocket;
 
 // C ABI — only compiled with the `ffi` feature, so pure-Rust consumers don't
 // carry the `#[no_mangle] extern "C"` symbols. Build with `--features ffi` to
 // produce a C-linkable library (see the feature doc in Cargo.toml). Never on wasm.
-#[cfg(all(feature = "ffi", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "ffi",
+    not(all(target_arch = "wasm32", not(target_os = "wasi")))
+))]
 pub mod ffi;
 
 // ─── Public re-exports ──────────────────────────────────────────────────────
@@ -136,26 +147,26 @@ pub use crate::cancel::CancelToken;
 pub use crate::error::{Error, Result};
 pub use crate::url::Url;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::cookie::{Cookie, CookieJar, SameSite};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::download::{
     download, download_to_tmp, fetch_to_file, fetch_to_tmp, DownloadOptions, DownloadOutcome,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::http::{
     send_multiplexed, send_multiplexed_traced, BodyReader, HttpVersionPref, Priority, ProxyConfig,
     Request, Response, ResponseHead, Timing, TlsInfo,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::multi::{EasyId, Multi};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::net::Client;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::tmpfile::TempBlob;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::transfer::{transfer, transfer_url};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::websocket::{
     WebSocket, WsClose, WsEvent, WsFrame, WsMessage, WsOpcode, WsReader, WsShutdown, WsWriter,
 };
@@ -164,7 +175,7 @@ pub use crate::websocket::{
 ///
 /// Native-only: the browser cannot block, so on wasm use the async
 /// [`aio::get`] instead.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub fn get<U: AsRef<str>>(url: U) -> Result<Response> {
     Request::get(url.as_ref())?.send()
 }
@@ -172,7 +183,18 @@ pub fn get<U: AsRef<str>>(url: U) -> Result<Response> {
 /// Perform an arbitrary HTTP request. Convenience wrapper over [`Request`].
 ///
 /// Native-only: on wasm use the async [`aio::request`] instead.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub fn request<U: AsRef<str>>(method: &str, url: U) -> Result<Response> {
     Request::new(method, url.as_ref())?.send()
+}
+
+/// Close every idle pooled HTTP/1.1 and HTTP/2 connection.
+///
+/// Call this before `main` returns on `wasm32-wasip3`. Some hosts keep
+/// guest sockets alive past that point otherwise. Native processes don't
+/// need the call; the OS reclaims sockets on exit.
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
+pub fn close_idle_connections() {
+    crate::pool::shutdown_all();
+    crate::http2::shutdown_pool();
 }

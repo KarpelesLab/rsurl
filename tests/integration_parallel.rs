@@ -4,12 +4,15 @@
 //! Accept-Ranges) and ranged GET (206), and counts the range requests it
 //! serves so the test can confirm the download was actually segmented.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
+
+use common::rsurl_cmd;
 
 /// 4 MiB of a deterministic pattern.
 fn payload() -> Vec<u8> {
@@ -125,10 +128,9 @@ struct Run {
 /// Run `rsurl --parallel-segments[ n] [-#] -o tmp url`. `segments == None` omits
 /// the count (exercising the default of 4); `progress` adds `-#`.
 fn run_download_ex(url: &str, segments: Option<u32>, progress: bool) -> Run {
-    let bin = env!("CARGO_BIN_EXE_rsurl");
     let uniq = OUT_SEQ.fetch_add(1, Ordering::SeqCst);
     let out = std::env::temp_dir().join(format!("rsurl_par_{}_{}", std::process::id(), uniq));
-    let mut cmd = Command::new(bin);
+    let mut cmd = rsurl_cmd();
     cmd.arg("--parallel-segments");
     if let Some(n) = segments {
         cmd.arg(n.to_string());
@@ -157,6 +159,10 @@ fn run_download(url: &str, segments: u32) -> (Vec<u8>, bool) {
 }
 
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: --parallel-segments spawns real OS threads (Downloader::run_chunks), which wasm32-wasip3 cannot do"
+)]
 fn parallel_segments_reassembles_file() {
     let server = start(true);
     let url = format!("http://127.0.0.1:{}/big", server.port);
@@ -172,6 +178,10 @@ fn parallel_segments_reassembles_file() {
 }
 
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: --parallel-segments spawns real OS threads (Downloader::run_chunks), which wasm32-wasip3 cannot do"
+)]
 fn bare_flag_defaults_to_four_segments() {
     let server = start(true);
     let url = format!("http://127.0.0.1:{}/big", server.port);
@@ -188,6 +198,10 @@ fn bare_flag_defaults_to_four_segments() {
 }
 
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: --parallel-segments spawns real OS threads (Downloader::run_chunks), which wasm32-wasip3 cannot do"
+)]
 fn progress_flag_renders_and_keeps_file_intact() {
     let server = start(true);
     let url = format!("http://127.0.0.1:{}/big", server.port);

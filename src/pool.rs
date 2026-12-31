@@ -249,6 +249,11 @@ impl<C> CorePool<C> {
     fn len(&self) -> usize {
         self.entries.values().map(Vec::len).sum()
     }
+
+    /// Drop every parked connection, closing its socket.
+    fn shutdown_all(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// Plain-HTTP idle conns for the sans-IO core path.
@@ -273,6 +278,19 @@ static POOL_CORE_TLS: OnceLock<Mutex<CorePool<CoreTlsConn>>> = OnceLock::new();
 #[cfg(feature = "purecrypto-tls")]
 pub(crate) fn core_tls() -> &'static Mutex<CorePool<CoreTlsConn>> {
     POOL_CORE_TLS.get_or_init(|| Mutex::new(CorePool::new()))
+}
+
+/// Close every idle HTTP/1.1 connection parked here.
+///
+/// A no-op if the pool was never used. See `crate::close_idle_connections`.
+pub(crate) fn shutdown_all() {
+    if let Some(p) = POOL_CORE_PLAIN.get() {
+        p.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+    }
+    #[cfg(feature = "purecrypto-tls")]
+    if let Some(p) = POOL_CORE_TLS.get() {
+        p.lock().unwrap_or_else(|e| e.into_inner()).shutdown_all();
+    }
 }
 
 #[cfg(test)]
