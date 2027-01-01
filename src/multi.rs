@@ -9,6 +9,10 @@
 //! libcurl `curl_multi_*` interface expects, without pulling in an async
 //! runtime.
 //!
+//! Without threads (e.g. `wasm32-wasip3`), [`perform`](Multi::perform) runs
+//! each transfer synchronously instead — callers lose concurrency, not
+//! correctness.
+//!
 //! ```no_run
 //! use rsurl::{Request, multi::Multi};
 //! let mut m = Multi::new();
@@ -31,11 +35,24 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::error::Result;
 use crate::http::{Request, Response};
+
+/// Whether worker threads are available. Mirrors `shared_available` in
+/// `src/http2.rs`.
+fn thread_spawn_available() -> bool {
+    static PROBE: OnceLock<bool> = OnceLock::new();
+    *PROBE.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("rsurl-multi-probe".into())
+            .spawn(|| {})
+            .is_ok()
+    })
+}
 
 /// Identifies a transfer added to a [`Multi`]. Returned by [`Multi::add`] and
 /// echoed back with each completion.
@@ -101,25 +118,32 @@ impl Multi {
         }
     }
 
-    /// Start every pending transfer (one worker thread each) and collect any
-    /// completions that have arrived. Returns the number still running.
+    /// Start every pending transfer and collect any completions that have
+    /// arrived. Returns the number still running.
     pub fn perform(&mut self) -> usize {
+        let threaded = thread_spawn_available();
         for (id, req) in self.pending.drain(..) {
-            let tx = self.tx.clone();
-            let handle = std::thread::spawn(move || {
-                // `send` consumes the request and blocks until done; the result
-                // (Ok or Err) is posted exactly once. A panic inside the
-                // transfer (e.g. from a user-supplied resolver or connector) is
-                // caught and posted as an error: otherwise nothing would ever
-                // arrive and `poll(None)` / `wait_all` would block forever.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| req.send()))
+            // `send` consumes the request and blocks until done; the result
+            // (Ok or Err) is posted exactly once. A panic inside the transfer
+            // (e.g. from a user-supplied resolver or connector) is caught and
+            // posted as an error: otherwise nothing would ever arrive and
+            // `poll(None)` / `wait_all` would block forever.
+            let run = move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| req.send()))
                     .unwrap_or_else(|_| {
                         Err(crate::error::Error::BadResponse("transfer panicked".into()))
-                    });
-                let _ = tx.send((id, result));
-            });
-            self.workers.push((id, handle));
-            self.running += 1;
+                    })
+            };
+            if threaded {
+                let tx = self.tx.clone();
+                let handle = std::thread::spawn(move || {
+                    let _ = tx.send((id, run()));
+                });
+                self.workers.push((id, handle));
+                self.running += 1;
+            } else {
+                self.ready.push_back((id, run()));
+            }
         }
         self.drain_ready();
         self.running

@@ -24,12 +24,18 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 name = "rsurl"
 path = "src/bin/rsurl.rs"
 
+[lints.rust]
+# `rsurl_wasi_runner` marks tests wasm32-wasip3 can't support (e.g. threaded
+# `--parallel-segments`). RUSTFLAGS sets it; see `tests/common/mod.rs`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rsurl_wasi_runner)'] }
+
 [features]
 # Default: TLS on purecrypto (the only backend), plus the SSH and BitTorrent
 # stacks. An HTTP-only consumer can drop
 # both with `--no-default-features --features purecrypto-tls,idn`, which also
-# stops `puressh` from being pulled in at all.
-default = ["purecrypto-tls", "idn", "bittorrent", "ssh"]
+# stops `puressh` from being pulled in at all. `wasi-http` is on by default
+# too; it's a no-op outside `wasm32-wasip3` (see below).
+default = ["purecrypto-tls", "idn", "bittorrent", "ssh", "wasi-http"]
 # BitTorrent client (`.torrent` / `magnet:`): bencode, trackers, DHT, peer wire
 # protocol, seeding. Pure Rust on `purecrypto` + std — adds no new dependency,
 # so the feature is purely organizational (lets it be compiled out).
@@ -69,6 +75,17 @@ tokio-rt = ["dep:tokio"]
 # otherwise carry those un-elidable, clash-prone global symbols in their
 # binaries. (The cdylib/staticlib crate-types still build without it, just with
 # no rsurl_* symbols — `crate-type` can't be feature-conditional in Cargo.)
+# `wasi:http/client` transport, via `wstd`, for the blocking CLI engine's
+# single-hop dial (see `src/wasi_http.rs`). Only on `wasm32-wasip3`; a no-op
+# elsewhere.
+#
+# `src/http.rs` already covers a host with `wasi:sockets` (e.g. wasmtime's
+# CLI). This is for a host with `wasi:http` but no raw TCP, e.g. a browser
+# via JCO — direct requests only: no proxy, custom connector,
+# `--resolve`/`--connect-to`, or streaming upload.
+#
+# On by default for `wasm32-wasip3`; drop with `--no-default-features`.
+wasi-http = ["dep:wstd", "dep:http"]
 ffi = []
 
 [dependencies]
@@ -165,27 +182,39 @@ intl = { version = "0.6.5", optional = true, default-features = false, features 
 # testable with `#[tokio::test]`) on its own.
 tokio = { version = "1", optional = true, default-features = false, features = ["net", "time", "io-util", "rt", "macros"] }
 
-# ── Native-only backends ─────────────────────────────────────────────────────
+# ── Native-and-WASI backends ─────────────────────────────────────────────────
 # The pure-Rust crypto/compression/PSL stack rsurl's own net/proto/tls layer is
-# built on. None of it is reachable on `wasm32-unknown-unknown` (the browser
-# owns TLS, decompression, and cookie scoping), and `purecrypto` in particular
-# does not even compile there (its `OsRng` is std+unix/windows only). Keeping
-# these out of the wasm dependency graph is what lets the crate build for the
-# browser at all. All pure Rust, no C toolchain — see the per-crate notes above.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-purecrypto = "0.10.9"
+# built on. Covers every target but the browser (`wasm32-unknown-unknown`,
+# which owns TLS/decompression/cookie scoping itself); WASI
+# (`wasm32-wasip*`) has real `std::net` sockets via `wasi:sockets`.
+#
+# `purecrypto`'s `OsRng` needs its `wasi-getrandom` feature on
+# `target_os = "wasi"` (its default backends cover only
+# unix/windows/the browser's `"unknown"`); the feature is a no-op elsewhere.
+#
+# All pure Rust, no C toolchain — see the per-crate notes above.
+[target.'cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))'.dependencies]
+purecrypto = { version = "0.10.9", features = ["wasi-getrandom"] }
 zeroize = "1"
 compcol = { version = "0.8.3", default-features = false, features = ["std", "gzip", "zlib", "zstd", "brotli", "lzw", "qpack"] }
 psl2 = { version = "0.1", default-features = false }
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+# Only for the `wasi-http` feature (`src/wasi_http.rs`).
+wstd = { version = "0.7", default-features = false, optional = true }
+http = { version = "1", optional = true }
 
 # ── Browser (wasm32) backend ────────────────────────────────────────────────
 # On `wasm32-unknown-unknown` rsurl cannot open sockets or run its own TLS/HTTP
 # stack — the browser does. The unified async API (`crate::aio`) therefore routes
 # HTTP through the Fetch API and WebSockets through the native `WebSocket`
-# object, via these bindings. Native builds never pull them in (the whole
-# `net`/`proto`/`tls` stack and every socket-bound protocol module is
-# `#[cfg(not(target_arch = "wasm32"))]` instead). All pure Rust, no C.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
+# object, via these bindings.
+#
+# Native and WASI exclude only this target: both pull in the whole
+# `net`/`proto`/`tls` stack and every socket-bound protocol module.
+#
+# All pure Rust, no C.
+[target.'cfg(all(target_arch = "wasm32", not(target_os = "wasi")))'.dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

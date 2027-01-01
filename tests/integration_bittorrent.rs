@@ -4,6 +4,8 @@
 //! framing, the piece picker, and storage together.
 #![cfg(feature = "bittorrent")]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::net::{TcpListener, TcpStream};
@@ -154,6 +156,10 @@ fn downloads_and_verifies_from_seeder() {
 /// Drive the actual `rsurl` binary: `--torrent --bt-peer <seeder> -o <file>`
 /// against a `.torrent` on disk and the in-process seeder.
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: the BitTorrent engine spawns real OS threads unconditionally (peer workers, DHT, seeding), which wasm32-wasip3 cannot do"
+)]
 fn cli_downloads_torrent_to_output() {
     let data: Vec<u8> = (0..18_000u32)
         .map(|i| (i.wrapping_mul(7) % 251) as u8)
@@ -614,6 +620,10 @@ fn download_window_extracts_one_file() {
 /// `--bt-info` prints decoded metadata as JSON; `--bt-concat` and `--bt-file`
 /// drive the binary end to end against the in-process seeder.
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: the BitTorrent engine spawns real OS threads unconditionally (peer workers, DHT, seeding), which wasm32-wasip3 cannot do"
+)]
 fn cli_bt_info_concat_and_file() {
     let (data, torrent_bytes, meta) =
         make_multi_torrent_bytes(&[("a.bin", 12_000), ("b.bin", 8_000)], 4096, "pack");
@@ -839,6 +849,10 @@ fn start_meta_seeder(data: Vec<u8>, info_bytes: Vec<u8>) -> u16 {
 /// Full magnet flow through the binary: fetch the info dict via ut_metadata,
 /// then download + verify the data — all from one in-process seeder.
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: the BitTorrent engine spawns real OS threads unconditionally (peer workers, DHT, seeding), which wasm32-wasip3 cannot do"
+)]
 fn cli_downloads_magnet() {
     let data: Vec<u8> = (0..30_000u32)
         .map(|i| (i.wrapping_mul(13) % 247) as u8)
@@ -879,6 +893,10 @@ fn cli_downloads_magnet() {
 /// listen port; a test leecher drains the whole torrent (ratio 1.0), after
 /// which the binary must exit on its own.
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: the BitTorrent engine spawns real OS threads unconditionally (peer workers, DHT, seeding), which wasm32-wasip3 cannot do"
+)]
 fn cli_seeds_until_share_ratio() {
     use std::io::Read;
 
@@ -1006,26 +1024,7 @@ fn cli_seeds_until_share_ratio() {
     let _ = std::fs::remove_file(&torrent_path);
 }
 
-/// The `rsurl` binary under test, isolated from the developer's environment:
-/// inherited `http_proxy`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` would otherwise
-/// route requests for non-loopback test hostnames (`--resolve`, `--connect-to`)
-/// through an unrelated proxy and fail the test spuriously.
-fn rsurl_cmd() -> std::process::Command {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rsurl"));
-    for var in [
-        "http_proxy",
-        "HTTP_PROXY",
-        "https_proxy",
-        "HTTPS_PROXY",
-        "all_proxy",
-        "ALL_PROXY",
-        "no_proxy",
-        "NO_PROXY",
-    ] {
-        cmd.env_remove(var);
-    }
-    cmd
-}
+use common::rsurl_cmd;
 
 // ---------------------------------------------------------------------------
 // Swarm-liveness and output-finalisation regressions (scripted peers).

@@ -10,10 +10,13 @@
 
 #![cfg(all(feature = "ssh", unix))]
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Arc;
 
+use common::rsurl_cmd;
 use puressh::auth::{AuthAttempt, AuthDecision, Authenticator};
 use puressh::hostkey::{Ed25519HostKey, HostKey};
 use puressh::server::{CommandHandler, Config, ExecResult, Server, SessionEnv, SubsystemHandler};
@@ -153,17 +156,7 @@ impl Fixture {
     }
 
     fn run(&self, extra: &[&str]) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rsurl"));
-        for var in [
-            "http_proxy",
-            "https_proxy",
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "all_proxy",
-            "ALL_PROXY",
-        ] {
-            cmd.env_remove(var);
-        }
+        let mut cmd = rsurl_cmd();
         cmd.env("HOME", &self.home.0)
             .env_remove("USERPROFILE")
             .arg("-sS")
@@ -284,6 +277,10 @@ fn insecure_skips_check_and_does_not_write_known_hosts() {
 }
 
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: puressh's known_hosts save path calls std::process::id(), unsupported on wasm32-wasip3"
+)]
 fn accept_new_trusts_on_first_use_and_saves() {
     let f = Fixture::start("acceptnew");
     assert_ok(&f.run(&["--ssh-accept-new"]));

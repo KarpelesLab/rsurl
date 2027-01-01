@@ -3,6 +3,8 @@
 //! in-memory mock), these exercise the full handshake, client-side masking,
 //! and — for the CLI test — the `rsurl` binary's `ws://` mode.
 
+mod common;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +12,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use common::rsurl_cmd;
 use rsurl::{WebSocket, WsMessage};
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -416,11 +419,10 @@ fn subprotocol_is_negotiated() {
 
 #[test]
 fn cli_sends_stdin_lines_and_prints_echoes() {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let port = start_echo_server();
-    let bin = env!("CARGO_BIN_EXE_rsurl");
 
-    let mut child = Command::new(bin)
+    let mut child = rsurl_cmd()
         .arg(format!("ws://127.0.0.1:{port}/"))
         // --max-time bounds the run in case the server misbehaves; the closing
         // handshake should end it well before this.

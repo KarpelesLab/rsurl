@@ -8,27 +8,7 @@ use std::io::Write;
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use common::{Request as SReq, Response as SResp, TestServer};
-
-/// The `rsurl` binary under test, isolated from the developer's environment:
-/// inherited `http_proxy`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` would otherwise
-/// route requests through an unrelated proxy and fail the test spuriously.
-fn rsurl_cmd() -> std::process::Command {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rsurl"));
-    for var in [
-        "http_proxy",
-        "HTTP_PROXY",
-        "https_proxy",
-        "HTTPS_PROXY",
-        "all_proxy",
-        "ALL_PROXY",
-        "no_proxy",
-        "NO_PROXY",
-    ] {
-        cmd.env_remove(var);
-    }
-    cmd
-}
+use common::{rsurl_cmd, Request as SReq, Response as SResp, TestServer};
 
 fn run(args: &[&str]) -> Output {
     rsurl_cmd()
@@ -946,6 +926,10 @@ fn https_proxy_untrusted_cert_rejected_by_default_and_with_k() {
 
 /// `--proxy-insecure` accepts the untrusted proxy; `--proxy-cacert` trusts it.
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: the HTTPS-proxy CONNECT tunnel calls TcpStream::try_clone, unsupported on wasm32-wasip3 (wasi:sockets has no fd duplication)"
+)]
 fn https_proxy_insecure_and_cacert_accept_proxy() {
     let out = run_via_https_proxy(&["--proxy-insecure"], "http://origin.test/");
     assert!(
@@ -986,6 +970,10 @@ fn https_proxy_insecure_and_cacert_accept_proxy() {
 /// with an untrusted certificate behind the proxy is still rejected, and is
 /// accepted once the origin's own `--cacert` (or `-k`) trusts it.
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: the HTTPS-proxy CONNECT tunnel calls TcpStream::try_clone, unsupported on wasm32-wasip3 (wasi:sockets has no fd duplication)"
+)]
 fn https_proxy_insecure_keeps_origin_verification() {
     let out = run_via_https_proxy(&["--proxy-insecure"], "https://localhost/");
     assert!(
@@ -1040,6 +1028,10 @@ fn proxy_cacert_missing_file_exits_77() {
 /// that trickles its banner one byte every 100 ms (so no single read ever
 /// idles out) must still be cut off after ~1 s with curl's exit 28.
 #[test]
+#[cfg_attr(
+    rsurl_wasi_runner,
+    ignore = "WASI: dict:// splits its writer via TcpStream::try_clone, unsupported on wasm32-wasip3 (wasi:sockets has no fd duplication)"
+)]
 fn max_time_bounds_a_trickling_non_http_transfer() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

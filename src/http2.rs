@@ -3436,6 +3436,14 @@ impl SharedPool {
         self.lock().conns.get(key).cloned().unwrap_or_default()
     }
 
+    /// Kill every pooled connection. See `crate::close_idle_connections`.
+    fn shutdown_all(&self) {
+        // Drop after releasing the lock: dropping a handle re-locks the pool (mirrors `remove`).
+        let removed: Vec<Arc<ConnHandle>> =
+            self.lock().conns.drain().flat_map(|(_, v)| v).collect();
+        drop(removed);
+    }
+
     fn len(&self, key: &PoolKey) -> usize {
         self.lock().conns.get(key).map_or(0, Vec::len)
     }
@@ -3549,6 +3557,15 @@ static POOL: OnceLock<Arc<SharedPool>> = OnceLock::new();
 
 fn global_pool() -> &'static Arc<SharedPool> {
     POOL.get_or_init(SharedPool::new)
+}
+
+/// Close every pooled HTTP/2 connection.
+///
+/// A no-op if the pool was never used. See `crate::close_idle_connections`.
+pub(crate) fn shutdown_pool() {
+    if let Some(pool) = POOL.get() {
+        pool.shutdown_all();
+    }
 }
 
 /// A TLS session on which ALPN selected `h2`, and what was learnt dialing it.

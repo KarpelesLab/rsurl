@@ -9,7 +9,7 @@
 //! `FuturesUnordered` / `JoinSet` instead of a curl-style multi handle.
 //!
 //! ```no_run
-//! # #[cfg(all(feature = "tokio-rt", not(target_arch = "wasm32")))]
+//! # #[cfg(all(feature = "tokio-rt", not(all(target_arch = "wasm32", not(target_os = "wasi")))))]
 //! # async fn ex() -> Result<(), rsurl::Error> {
 //! let rt = rsurl::aio::TokioRuntime;
 //! let resp = rsurl::aio::get(&rt, "https://example.com/").await?;
@@ -60,20 +60,20 @@
 //!
 //! ```no_run
 //! # use rsurl::aio::{Result, WsMessage};
-//! # #[cfg(all(feature = "tokio-rt", not(target_arch = "wasm32")))]
+//! # #[cfg(all(feature = "tokio-rt", not(all(target_arch = "wasm32", not(target_os = "wasi")))))]
 //! # type Sock = rsurl::aio::TokioWebSocket;
-//! # #[cfg(target_arch = "wasm32")]
+//! # #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 //! # type Sock = rsurl::aio::WebSocket;
 //! // The connect is target-specific…
-//! # #[cfg(all(feature = "tokio-rt", not(target_arch = "wasm32")))]
+//! # #[cfg(all(feature = "tokio-rt", not(all(target_arch = "wasm32", not(target_os = "wasi")))))]
 //! async fn open(url: &str) -> Result<Sock> {
 //!     Sock::connect(&rsurl::aio::TokioRuntime, url).await
 //! }
-//! # #[cfg(target_arch = "wasm32")]
+//! # #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 //! # async fn open(url: &str) -> Result<Sock> { Sock::connect(url).await }
 //!
 //! // …everything after it is not.
-//! # #[cfg(any(target_arch = "wasm32", all(feature = "tokio-rt", not(target_arch = "wasm32"))))]
+//! # #[cfg(any(all(target_arch = "wasm32", not(target_os = "wasi")), all(feature = "tokio-rt", not(all(target_arch = "wasm32", not(target_os = "wasi"))))))]
 //! async fn echo(ws: &mut Sock) -> Result<()> {
 //!     ws.send_text("ping").await?;
 //!     while let Some(msg) = ws.recv().await {
@@ -110,33 +110,39 @@ use crate::error::Error;
 pub use crate::error::Result;
 
 // ─── Native (socket) backend ────────────────────────────────────────────────
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod native;
 // Same `WebSocket` name/surface as the browser one, but generic over the
 // runtime's connection and taking a `Runtime` at connect (there is no implicit
 // event loop natively).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 mod ws;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use crate::io::runtime::{AsyncConn, Runtime};
-#[cfg(all(feature = "tokio-rt", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "tokio-rt",
+    not(all(target_arch = "wasm32", not(target_os = "wasi")))
+))]
 pub use crate::io::tokio::{TokioConn, TokioRuntime};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use native::{get, post, request};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 pub use ws::WebSocket;
 
 /// The [`WebSocket`] type produced by [`TokioRuntime`] — the name to write down
 /// when storing one in a struct, since `WebSocket` is generic over the runtime's
 /// connection type.
-#[cfg(all(feature = "tokio-rt", not(target_arch = "wasm32")))]
+#[cfg(all(
+    feature = "tokio-rt",
+    not(all(target_arch = "wasm32", not(target_os = "wasi")))
+))]
 pub type TokioWebSocket = WebSocket<TokioConn>;
 
 // ─── Browser (fetch / WebSocket) backend ────────────────────────────────────
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 mod wasm;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 pub use wasm::{get, post, request, WebSocket, WsSink, WsStream};
 
 /// A buffered HTTP response from [`request`] (or [`get`] / [`post`]).
@@ -350,14 +356,14 @@ macro_rules! tls_setters {
         $(#[$doc])*
         ///
         /// Ignored on wasm, where the browser owns TLS.
-        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        #[cfg_attr(all(target_arch = "wasm32", not(target_os = "wasi")), allow(unused_mut))]
         pub fn $name(mut self, $arg: $ty) -> Self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
             {
                 let $s = self.tls_settings_mut();
                 $apply;
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
             let _ = $arg;
             self
         }
@@ -449,7 +455,7 @@ impl Request {
     }
 
     /// The TLS settings the builders mutate.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
     fn tls_settings_mut(&mut self) -> &mut crate::tls::TlsSettings {
         &mut self.tls.settings
     }
@@ -485,7 +491,7 @@ impl Request {
 /// browser's own policy.
 #[derive(Clone, Default)]
 pub struct TlsOptions {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
     settings: crate::tls::TlsSettings,
 }
 
@@ -496,7 +502,7 @@ impl TlsOptions {
     }
 
     /// The TLS settings the builders mutate.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
     fn tls_settings_mut(&mut self) -> &mut crate::tls::TlsSettings {
         &mut self.settings
     }
@@ -504,7 +510,7 @@ impl TlsOptions {
     tls_setters!();
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", not(target_os = "wasi"))))]
 impl std::fmt::Debug for TlsOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = &self.settings;
@@ -532,7 +538,7 @@ impl std::fmt::Debug for TlsOptions {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
 impl std::fmt::Debug for TlsOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TlsOptions").finish_non_exhaustive()

@@ -210,6 +210,51 @@ jobs:
         # crate — not just the lib — compiles for the browser target.
         run: cargo build --target wasm32-unknown-unknown --no-default-features --features idn
 
+  wasip3:
+    name: wasm32-wasip3 (WASI) build & integration tests
+    runs-on: ubuntu-latest
+    # Unlike the browser job above, WASI has real `std::net` sockets, so it
+    # shares the native net/proto/tls/purecrypto stack.
+    #
+    # WASI lacks real threads and `TcpStream::try_clone`; affected tests
+    # carry `#[cfg_attr(rsurl_wasi_runner, ignore = "...")]`. See `rsurl_cmd`
+    # in tests/common/mod.rs.
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust (with wasm32-wasip3 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip3
+          components: clippy
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasip3
+
+      - name: Install wasmtime
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasmtime
+
+      - name: Clippy (warnings denied)
+        run: cargo clippy --target wasm32-wasip3 --lib --bins -- -D warnings
+
+      - name: Build the WASI binary (default features — ssh, bittorrent, idn, purecrypto-tls)
+        run: cargo build --target wasm32-wasip3 --bin rsurl
+
+      - name: Run integration tests via wasmtime
+        # Native test binaries stay on the runner; only the WASI binary runs
+        # through wasmtime, as a subprocess — see `rsurl_cmd`. Every test
+        # file now runs safely here (a few tests are `#[cfg_attr(ignore)]`
+        # here, one runs only here), so a plain `cargo test` covers them all.
+        env:
+          RUSTFLAGS: --cfg rsurl_wasi_runner
+          RSURL_WASM_RUNNER: wasmtime
+          RSURL_WASM_BINARY: ${{ github.workspace }}/target/wasm32-wasip3/debug/rsurl.wasm
+        run: cargo test -- --test-threads=1
+
   fullrust:
     name: fullrust (libc-free static Linux)
     runs-on: ubuntu-latest
